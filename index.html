@@ -129,6 +129,13 @@
     .typing-dots i:nth-child(2) { animation-delay: .15s; }
     .typing-dots i:nth-child(3) { animation-delay: .3s; }
     @keyframes typingBounce { 0%, 60%, 100% { transform: translateY(0); opacity: .4; } 30% { transform: translateY(-3px); opacity: 1; } }
+    /* Rolling balance digits: each digit slides to its new value instead of the screen reloading */
+    .roll-num { display: inline-flex; align-items: flex-start; vertical-align: bottom; font-variant-numeric: tabular-nums; }
+    .roll-col { display: inline-block; height: 1.1em; line-height: 1.1em; overflow: hidden; }
+    .roll-strip { display: flex; flex-direction: column; transition: transform .7s cubic-bezier(.2,.7,.2,1); will-change: transform; }
+    .roll-strip > span { display: block; height: 1.1em; line-height: 1.1em; text-align: center; }
+    .roll-ch { display: inline-block; height: 1.1em; line-height: 1.1em; }
+    @media (prefers-reduced-motion: reduce) { .roll-strip { transition: none !important; } }
   </style>
 </head>
 <body class="bg-[#0E0E0E] m-0 p-0">
@@ -2685,16 +2692,7 @@ var qrcode = function() {
       }
       // Takes in the server's copy, keeping anything this device changed (see mergeValue). Returns true when what is on screen changed.
       
-      // The server wallet is the live balance. Apply it to the active business, which is what the home screen shows.
-    function applyServerWallet(res) {
-      const w = res && res.wallet;
-      if (!w || typeof w !== 'object' || !state.business) return;
-      ['usd', 'btc', 'gold'].forEach(a => {
-        const v = Number(w[a]);
-        if (Number.isFinite(v) && v >= 0) state.business[a] = Math.round(v * 100) / 100;
-      });
-    }
-    async function pullInner() {
+      async function pullInner() {
         if (!getToken()) return false;
         const res = await api('/api/sync');
         const remote = (res.state && typeof res.state === 'object') ? res.state : {};
@@ -2709,7 +2707,6 @@ var qrcode = function() {
           VIEW_ONLY_KEYS.forEach(k => { if (k in local) fresh[k] = local[k]; });
           const before = JSON.stringify(local);
           state = normalizeState(fresh);
-          applyServerWallet(res);
           if (res.user) applyUserToProfile(res.user);
           lastRemoteJson = remoteJson;
           lastSyncedJson = remoteJson;
@@ -2787,7 +2784,6 @@ var qrcode = function() {
             Object.keys(res.state).forEach(k => { base[k] = res.state[k]; });
           }
           state = normalizeState(base);
-          applyServerWallet(res);
           if (res.user) applyUserToProfile(res.user);
           lastSyncedJson = JSON.stringify(serializePersist());
           lastRemoteJson = JSON.stringify(res.state && typeof res.state === 'object' ? res.state : {});
@@ -3029,6 +3025,8 @@ var qrcode = function() {
       if (typeof s.activeBiz !== 'number' || !s.businesses[s.activeBiz]) s.activeBiz = 0;
       // Placeholder used by the money maths until the account creates its first business
       s.business = s.businesses[s.activeBiz] || blank();
+      s.businesses.forEach((b, i) => { if (!b.id) b.id = 'biz_' + i; });
+      if (Array.isArray(s.customers)) s.customers.forEach(c => { if (c && !c.businessId) c.businessId = (s.businesses[0] && s.businesses[0].id) || 'biz_0'; });
       if (!Array.isArray(s.notifications)) s.notifications = [];
       if (!Array.isArray(s.paymentLinks)) s.paymentLinks = [];
       if (!s.communityPosts || typeof s.communityPosts !== 'object') s.communityPosts = {};
@@ -3095,6 +3093,40 @@ var qrcode = function() {
       return '$' + val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
 
+    // Rolling digits: the number slides to its new value (up when it rises, down when it falls)
+    const rollShown = {};
+    const ROLL_CELL = 1.1; // height of one digit, in em
+    function rollBalanceHTML(key, num) {
+      const to = formatMoney(num).slice(1); // digits and separators, no $
+      const from = rollShown[key] != null ? rollShown[key] : to;
+      rollShown[key] = to;
+      const len = Math.max(to.length, from.length);
+      const f = from.padStart(len, ' ');
+      const t = to.padStart(len, ' ');
+      let cells = '';
+      for (let i = 0; i < len; i++) {
+        const c = t[i];
+        const p = f[i];
+        if (/\d/.test(c)) {
+          const start = /\d/.test(p) ? p : c;
+          const digits = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(d => `<span>${d}</span>`).join('');
+          cells += `<span class="roll-col"><span class="roll-strip" data-to="${c}" style="transform:translateY(-${Number(start) * ROLL_CELL}em);transition:none">${digits}</span></span>`;
+        } else {
+          cells += `<span class="roll-ch">${c === ' ' ? '&nbsp;' : escHtml(c)}</span>`;
+        }
+      }
+      return `<span class="balance-dollar">$</span><span class="roll-num" aria-label="${escHtml(to)}">${cells}</span>`;
+    }
+    // Starts the slide once the new markup is in the page
+    function rollRun() {
+      const strips = document.querySelectorAll('.roll-strip[data-to]');
+      if (!strips.length) return;
+      strips.forEach(el => el.getBoundingClientRect()); // lock in the starting position
+      requestAnimationFrame(() => strips.forEach(el => {
+        el.style.transition = '';
+        el.style.transform = `translateY(-${Number(el.dataset.to) * ROLL_CELL}em)`;
+      }));
+    }
     function formatBalance(num) {
       return '<span class="balance-dollar">$</span>' + formatMoney(num).slice(1);
     }
@@ -3438,6 +3470,7 @@ var qrcode = function() {
       const same = key === lastScreenKey;
       lastScreenKey = key;
       renderScreen();
+      rollRun();
       if (same) document.querySelectorAll('#screen-container .animate-fade-in').forEach(el => { el.style.animation = 'none'; });
     }
 
@@ -3504,6 +3537,7 @@ var qrcode = function() {
       if (state.personalTab === 'EditProfile') return renderEditProfileTab();
       if (state.personalTab === 'Community') return renderCommunityPage();
       if (state.personalTab === 'Notifications') return renderNotificationsTab();
+      if (state.personalTab === 'BizPage') return renderBizPage();
       if (state.personalTab === 'Followers') return renderFollowListPage('followers');
       if (state.personalTab === 'Following') return renderFollowListPage('following');
       if (state.personalTab === 'PopularUsers') return renderPopularUsersPage();
@@ -3552,7 +3586,7 @@ var qrcode = function() {
               </div>
             ` : `
               <p class="text-[13px] text-[#9A9AA0] font-medium tracking-[-0.01em] mb-1">Total balance · All accounts</p>
-              <h1 class="text-[36px] balance-figure text-white">${formatBalance(totalAll)}</h1>
+              <h1 class="text-[36px] balance-figure text-white">${rollBalanceHTML('home-total', totalAll)}</h1>
               <div class="flex items-center justify-between mt-1">
                 <span class="text-[13px] text-[#8E8E93] tracking-[-0.01em]">Today</span>
                 <div class="w-24 flex items-center">${renderMiniLine(seriesFrom(state.totalLog, getAllAccountsTotal(), '1D'))}</div>
@@ -3658,7 +3692,7 @@ var qrcode = function() {
                     <div class="text-right">
                       <div class="flex items-center gap-1 text-[14px] text-white/90">
                         <svg class="w-4 h-4 text-[#8E8E93]" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
-                        <span>${compactNum(i === state.activeBiz ? state.customers.length + (state.simMemberCount || 0) : 1)}</span>
+                        <span>${compactNum(bizMemberCount(b.id || ('biz_' + i)))}</span>
                       </div>
                       <p class="text-[12px] text-[#8E8E93]">-</p>
                     </div>
@@ -4283,14 +4317,14 @@ var qrcode = function() {
       const cloudUser = WhopCloud.getUser();
 
       const createdRows = state.businesses.map((b, i) => `
-        <button onclick="setActiveBusiness(${i}, false); setPersonalTab('Community')" class="w-full flex items-center gap-4 py-4 border-b border-white/5 text-left">
+        <button onclick="openBizPage(${i}, 'own')" class="w-full flex items-center gap-4 py-4 border-b border-white/5 text-left">
           <div class="w-[64px] h-[64px] rounded-2xl flex items-center justify-center shrink-0 border border-white/10 overflow-hidden" style="background:${b.color};color:${b.textColor}">
             <span class="text-[24px]">${bizPic(b)}</span>
           </div>
           <div class="flex-1 min-w-0">
             <p class="text-[17px] font-medium text-white truncate">${escHtml(b.name)}</p>
             <p class="text-[14px] text-[#8E8E93] mt-1 flex items-center gap-3">
-              <span class="flex items-center gap-1">${ico(ICON.people, 'w-4 h-4')} ${compactNum(i === state.activeBiz ? state.customers.length + (state.simMemberCount || 0) : 1)}</span>
+              <span class="flex items-center gap-1">${ico(ICON.people, 'w-4 h-4')} ${compactNum(bizMemberCount(b.id || ('biz_' + i)))}</span>
               <span class="flex items-center gap-1">${ico(ICON.star, 'w-3.5 h-3.5')} ${bizRatingText(b)}</span>
             </p>
           </div>
@@ -5460,6 +5494,62 @@ async function transferSubmit() {
       return ((h >>> 0) % 10000) / 10000;
     }
 
+    // The business that is active right now (customers and sales are tagged with it)
+    function currentBizId() {
+      const b = state.businesses[state.activeBiz];
+      return (b && b.id) || 'biz_0';
+    }
+    // Real members of one business: the customers tagged with its id
+    function bizMemberCount(id) {
+      return (state.customers || []).filter(c => c.businessId === id).length;
+    }
+    // Business page data, set right before the page opens
+    let bizPageData = null;
+    function openBizPage(index, source) {
+      let b;
+      if (source === 'member') {
+        const r = (viewedUser && viewedUser.businesses || [])[index];
+        if (!r) return;
+        b = { name: r.name, initial: r.initial || String(r.name || '?').charAt(0).toUpperCase(), color: r.color || '#233663', textColor: r.textColor || '#5B8DF9', members: Number(r.members) || 0, rating: r.rating == null ? null : r.rating, from: 'UserProfile' };
+      } else {
+        const s2 = state.businesses[index];
+        if (!s2) return;
+        b = { name: s2.name, initial: s2.initial || String(s2.name || '?').charAt(0).toUpperCase(), color: s2.color, textColor: s2.textColor, members: bizMemberCount(s2.id || ('biz_' + index)), rating: null, from: 'Profile' };
+      }
+      bizPageData = b;
+      setPersonalTab('BizPage');
+    }
+    function renderBizPage() {
+      const b = bizPageData || { name: 'Business', initial: '?', color: '#233663', textColor: '#5B8DF9', members: 0, rating: null, from: 'Profile' };
+      const back = `<button onclick="setPersonalTab('${b.from}')" class="absolute left-4 top-3 p-1 text-white">${ico(ICON.back, 'w-6 h-6')}</button>`;
+      return `
+        <div class="relative min-h-[640px] animate-fade-in">
+          <div class="relative h-[96px] bg-gradient-to-b from-[#2A2A2D] to-[#141416]">${back}</div>
+          <div class="px-4 -mt-10 relative z-10">
+            <span class="w-[88px] h-[88px] rounded-2xl flex items-center justify-center text-[28px] font-semibold border-4 border-[#0E0E0E]" style="background:${escHtml(b.color)};color:${escHtml(b.textColor)}">${escHtml(String(b.initial).charAt(0))}</span>
+          </div>
+          <div class="px-4 pt-3">
+            <h1 class="text-[24px] font-bold text-white">${escHtml(b.name)}</h1>
+            <div class="flex gap-7 mt-4">
+              <div><p class="text-[20px] font-bold text-white">${compactNum(b.members)}</p><p class="text-[14px] text-[#8E8E93]">members</p></div>
+              <div><p class="text-[16px] font-medium text-white mt-1">${b.rating == null ? 'No ratings yet' : escHtml(String(b.rating))}</p><p class="text-[14px] text-[#8E8E93]">rating</p></div>
+            </div>
+          </div>
+        </div>`;
+    }
+    // A business row on another person's profile (data comes from the server)
+    function memberBizRow(b, i) {
+      const initial = escHtml(String(b.initial || b.name || '?').charAt(0).toUpperCase());
+      const rating = b.rating == null ? 'No ratings yet' : escHtml(String(b.rating));
+      return `
+        <button onclick="openBizPage(${i}, 'member')" class="w-full flex items-center gap-4 py-4 border-b border-white/5 text-left">
+          <div class="w-[64px] h-[64px] rounded-2xl flex items-center justify-center text-[24px] font-semibold shrink-0" style="background:${escHtml(b.color || '#233663')};color:${escHtml(b.textColor || '#5B8DF9')}">${initial}</div>
+          <div class="flex-1 min-w-0">
+            <p class="text-[17px] font-medium text-white truncate">${escHtml(b.name || 'Business')}</p>
+            <p class="text-[14px] text-[#8E8E93] mt-1">${compactNum(Number(b.members) || 0)} members · ${rating}</p>
+          </div>
+        </button>`;
+    }
     function bizRatingText(b) {
       const members = state.customers.length + (state.simMemberCount || 0);
       if (!members) return '0.0 (0)';
@@ -6081,9 +6171,10 @@ async function transferSubmit() {
         const u = a.user;
         const isActive = String(u.username).toLowerCase() === activeKey;
         const label = isActive ? profileName() : (u.display_name || u.username);
+        // Each row shows its own photo: the active account uses the live profile photo, the others the photo saved at sign-in.
         const avatar = isActive
           ? profilePicHTML()
-          : `<span class="text-[18px] font-medium text-white">${escHtml(String(label).charAt(0).toUpperCase())}</span>`;
+          : avatarImg(u.avatar, String(label).slice(0, 2).toUpperCase(), 'w-full h-full object-cover', 'text-[18px] font-medium text-white');
         const onTap = isActive ? "closeModal(); switchMode('personal');" : `chooseAccount('${escHtml(u.username)}')`;
         return `
           <button onclick="${onTap}" class="w-full flex items-center gap-4 px-3 py-3 rounded-2xl bg-white/[0.04] text-left mb-2">
@@ -6465,6 +6556,7 @@ async function transferSubmit() {
           isFollowing: !!res.is_following,
           isMe: !!res.is_me,
           creations: Array.isArray(res.creations) ? res.creations : [],
+          businesses: Array.isArray(res.businesses) ? res.businesses : [],
           loading: false
         });
         viewedUser.initials = profileInitials(viewedUser.name);
@@ -6631,8 +6723,9 @@ async function transferSubmit() {
            <button onclick="payMember()" class="mt-2.5 w-full rounded-xl py-3 text-[16px] font-semibold bg-[#262629] text-white">Pay</button>`;
       const tabBtn = (id, label) => `<button onclick="setMemberTab('${id}')" class="flex-1 py-3 text-[16px] font-medium ${tab === id ? 'text-white border-b-2 border-[#2563EB]' : 'text-[#8E8E93]'}">${label}</button>`;
       const emptyNote = msg => `<p class="py-12 text-center text-[15px] text-[#8E8E93]">${msg}</p>`;
+      const bizList = Array.isArray(u.businesses) ? u.businesses : [];
       const list = tab === 'Created'
-        ? (creations.length ? creations.map((c, i) => memberCreationRow(c, i)).join('') : emptyNote('No creations yet'))
+        ? (bizList.length ? bizList.map((b, i) => memberBizRow(b, i)).join('') : emptyNote('No businesses yet'))
         : emptyNote('Not joined any communities yet');
       const fmt = n => (Number(n) || 0).toLocaleString('en-US');
 
@@ -6649,7 +6742,7 @@ async function transferSubmit() {
             <h1 class="text-[24px] font-bold text-white flex items-center gap-2">${escHtml(u.name)}${u.verified ? ico(ICON.verified, 'w-5 h-5') : ''}</h1>
             <p class="text-[16px] text-[#8E8E93]">@${escHtml(u.handle)}</p>
             <div class="flex gap-7 mt-4">
-              <div><p class="text-[20px] font-bold text-white">${fmt(creations.length)}</p><p class="text-[14px] text-[#8E8E93]">created</p></div>
+              <div><p class="text-[20px] font-bold text-white">${fmt(bizList.length)}</p><p class="text-[14px] text-[#8E8E93]">created</p></div>
               <div><p class="text-[20px] font-bold text-white">${fmt(u.followers)}</p><p class="text-[14px] text-[#8E8E93]">followers</p></div>
               <div><p class="text-[20px] font-bold text-white">${fmt(u.following)}</p><p class="text-[14px] text-[#8E8E93]">following</p></div>
             </div>
@@ -7630,6 +7723,7 @@ function storefrontSVG() {
       const pal = BIZ_PALETTE[state.businesses.length % BIZ_PALETTE.length];
       state.businesses.push({
         ...JSON.parse(JSON.stringify(DEFAULT_STATE.business)),
+        id: 'biz_' + Date.now(),
         name: v,
         initial: v.charAt(0).toUpperCase(),
         color: pal.color,
@@ -7994,6 +8088,7 @@ function storefrontSVG() {
       } else {
         state.customers.unshift({
           id: 'cust_' + ts + '_' + Math.floor(Math.random() * 1e4),
+          businessId: currentBizId(),
           initials: buyerName.slice(0, 2).toUpperCase(),
           name: buyerName,
           email: buyerEmail,
@@ -8086,6 +8181,7 @@ function storefrontSVG() {
           else {
             state.customers.unshift({
               id: 'cust_' + ts + '_' + s,
+              businessId: currentBizId(),
               initials: buyer[0].slice(0, 2).toUpperCase(),
               name: buyer[0],
               email: buyer[1],
@@ -8715,7 +8811,7 @@ function storefrontSVG() {
       const bk = admBulk;
       const c = bk ? bk.byEmail.get(email) : state.customers.find(x => x.email === email);
       if (c) { c.spent = admR((c.spent || 0) + amt); return; }
-      const nc = { id: 'cust_' + Date.now() + '_' + (bk ? 'b' + (++bk.seq) : Math.floor(Math.random() * 1e4)), initials: name.slice(0, 2).toUpperCase(), name, email, spent: admR(amt), joined: 'Just now', membership: 'Member' };
+      const nc = { businessId: currentBizId(), id: 'cust_' + Date.now() + '_' + (bk ? 'b' + (++bk.seq) : Math.floor(Math.random() * 1e4)), initials: name.slice(0, 2).toUpperCase(), name, email, spent: admR(amt), joined: 'Just now', membership: 'Member' };
       if (bk) { bk.byEmail.set(email, nc); bk.newCust.push(nc); return; }
       state.customers.unshift(nc);
     }
