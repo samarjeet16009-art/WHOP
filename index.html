@@ -2685,7 +2685,16 @@ var qrcode = function() {
       }
       // Takes in the server's copy, keeping anything this device changed (see mergeValue). Returns true when what is on screen changed.
       
-      async function pullInner() {
+      // The server wallet is the live balance. Apply it to the active business, which is what the home screen shows.
+    function applyServerWallet(res) {
+      const w = res && res.wallet;
+      if (!w || typeof w !== 'object' || !state.business) return;
+      ['usd', 'btc', 'gold'].forEach(a => {
+        const v = Number(w[a]);
+        if (Number.isFinite(v) && v >= 0) state.business[a] = Math.round(v * 100) / 100;
+      });
+    }
+    async function pullInner() {
         if (!getToken()) return false;
         const res = await api('/api/sync');
         const remote = (res.state && typeof res.state === 'object') ? res.state : {};
@@ -2700,6 +2709,7 @@ var qrcode = function() {
           VIEW_ONLY_KEYS.forEach(k => { if (k in local) fresh[k] = local[k]; });
           const before = JSON.stringify(local);
           state = normalizeState(fresh);
+          applyServerWallet(res);
           if (res.user) applyUserToProfile(res.user);
           lastRemoteJson = remoteJson;
           lastSyncedJson = remoteJson;
@@ -2777,6 +2787,7 @@ var qrcode = function() {
             Object.keys(res.state).forEach(k => { base[k] = res.state[k]; });
           }
           state = normalizeState(base);
+          applyServerWallet(res);
           if (res.user) applyUserToProfile(res.user);
           lastSyncedJson = JSON.stringify(serializePersist());
           lastRemoteJson = JSON.stringify(res.state && typeof res.state === 'object' ? res.state : {});
