@@ -119,7 +119,7 @@
     /* ---- Welcome screen: three pieces at a time, swipe to change, rolling headline ---- */
     .gate-hero { position: relative; width: 100%; height: 190px; overflow: hidden; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
     .gate-item { position: absolute; left: 50%; top: 50%; width: 150px; height: auto; pointer-events: none; transition: transform .5s cubic-bezier(.2,.7,.2,1), opacity .5s ease; will-change: transform, opacity; }
-    .gate-word-wrap { transition: width .45s cubic-bezier(.2,.7,.2,1); }
+    .gate-word-wrap { transition: width .45s cubic-bezier(.2,.7,.2,1); overflow: visible; clip-path: polygon(-200px 0, calc(100% + 200px) 0, calc(100% + 200px) 100%, -200px 100%); }
     .gate-word-in { animation: gateWordIn .5s cubic-bezier(.2,.7,.2,1) both; }
     .gate-word-out { animation: gateWordOut .5s cubic-bezier(.2,.7,.2,1) both; }
     @keyframes gateWordIn { from { opacity: 0; transform: translateY(100%); } to { opacity: 1; transform: translateY(0); } }
@@ -2593,6 +2593,11 @@ var qrcode = function() {
         return uid;
       }
       function getToken() { return localStorage.getItem('whop_token') || ''; }
+      // Server-relative paths (like /uploads/…) are resolved against the server; full URLs and data URLs pass through.
+      function assetUrl(u) {
+        if (!u || /^(https?:|data:|blob:)/i.test(u)) return u;
+        return baseUrl() + (u.startsWith('/') ? u : '/' + u);
+      }
       function getUser() {
         try { return JSON.parse(localStorage.getItem('whop_user') || 'null'); } catch { return null; }
       }
@@ -2616,6 +2621,10 @@ var qrcode = function() {
       let syncTimer = null;
       let loadedOnce = false;
       let lastSyncedJson = null;
+      let lastRemoteJson = null; // the server's copy as last seen, used to tell when another device changed it
+      let remoteHook = null;     // called when a pull brought in changes that should be shown
+      // Per-device view state. Each device keeps its own; these are never taken from the server.
+      const VIEW_ONLY_KEYS = ['mode','personalTab','businessTab','businessSubTab','activeBiz','activeChatId','communityTab','profileTab','timeframe','msgQuery','newMsgQuery','prodQuery','searchQuery','payStatus','payMethod','payReason','custView','custStatus','selectedProductId','messageFilter'];
 
       function serializePersist() {
         if (state.profile) delete state.profile.pic; // photos live on the server now
@@ -2623,10 +2632,15 @@ var qrcode = function() {
         return persist;
       }
 
-      async function saveNow() {
+      // Pulls and saves run one at a time, so a save never races a pull.
+      let syncLock = Promise.resolve();
+      function withSyncLock(task) { const run = syncLock.then(task); syncLock = run.catch(() => {}); return run; }
+      function saveNow() { return withSyncLock(saveNowInner); }
+      async function saveNowInner() {
         if (!getToken()) return;
         clearTimeout(syncTimer);
         try {
+          await pullInner(); // take in what another device saved first, so this save never overwrites it
           const payload = serializePersist();
           const json = JSON.stringify(payload);
           if (json === lastSyncedJson) { status = 'synced'; return; }
@@ -2635,6 +2649,7 @@ var qrcode = function() {
             body: JSON.stringify({ state: payload })
           });
           lastSyncedJson = json;
+          lastRemoteJson = json;
           if (Array.isArray(res.businesses) && Array.isArray(state.businesses)) {
             res.businesses.forEach((sb, idx) => {
               if (sb && sb.id && state.businesses[idx] && !state.businesses[idx].id) {
@@ -2647,6 +2662,66 @@ var qrcode = function() {
         } catch (e) {
           status = 'offline';
         }
+      }
+
+      const isPlainObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+      // Merges one value three ways: b is what the server had at the last sync, l is this device, r is the server now.
+      // Objects merge field by field; lists of the same length merge item by item; otherwise a change made here wins.
+      function mergeValue(l, b, r) {
+        if (isPlainObj(l) && isPlainObj(r)) {
+          const bb = isPlainObj(b) ? b : {};
+          const out = {};
+          new Set([...Object.keys(l), ...Object.keys(r)]).forEach(k => {
+            if (!(k in l)) { if (!(k in bb)) out[k] = r[k]; return; } // removed here: stays removed
+            if (!(k in r)) { out[k] = l[k]; return; }
+            out[k] = mergeValue(l[k], bb[k], r[k]);
+          });
+          return out;
+        }
+        if (Array.isArray(l) && Array.isArray(r) && Array.isArray(b) && l.length === r.length && b.length === r.length) {
+          return l.map((item, i) => mergeValue(item, b[i], r[i]));
+        }
+        return JSON.stringify(l) !== JSON.stringify(b) ? l : r;
+      }
+      // Takes in the server's copy, keeping anything this device changed (see mergeValue). Returns true when what is on screen changed.
+      
+      async function pullInner() {
+        if (!getToken()) return false;
+        const res = await api('/api/sync');
+        const remote = (res.state && typeof res.state === 'object') ? res.state : {};
+        const remoteJson = JSON.stringify(remote);
+        let changed = false;
+        if (remoteJson !== lastRemoteJson) {
+          const local = serializePersist();
+          const base = lastSyncedJson ? JSON.parse(lastSyncedJson) : {};
+          const merged = mergeValue(local, base, remote);
+          const fresh = JSON.parse(JSON.stringify(DEFAULT_STATE));
+          Object.assign(fresh, merged);
+          VIEW_ONLY_KEYS.forEach(k => { if (k in local) fresh[k] = local[k]; });
+          const before = JSON.stringify(local);
+          state = normalizeState(fresh);
+          if (res.user) applyUserToProfile(res.user);
+          lastRemoteJson = remoteJson;
+          lastSyncedJson = remoteJson;
+          const { business, ...persist } = state;
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(persist));
+          if (JSON.stringify(serializePersist()) !== remoteJson) queueSave(); // this device has changes the server does not have yet
+          changed = JSON.stringify(serializePersist()) !== before;
+        }
+        // The profile photo lives on the user record too, so it is checked on every pull, not only when the saved state changed.
+        if (res.user && 'avatar' in res.user) {
+          const photo = res.user.avatar || null;
+          if (!state.profile) state.profile = {};
+          if (state.profile.avatar !== photo) {
+            state.profile.avatar = photo;
+            const { business, ...persist } = state;
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(persist));
+            queueSave();
+            changed = true;
+          }
+        }
+        if (changed && remoteHook) remoteHook();
+        return changed;
       }
 
       function queueSave() {
@@ -2671,7 +2746,7 @@ var qrcode = function() {
         if (u.display_name && (!state.profile.name || state.profile.name === 'Username')) state.profile.name = u.display_name;
         if (u.username && (!state.profile.handle || state.profile.handle === 'waxenbin2d')) state.profile.handle = u.username;
         if (u.bio && !state.profile.bio) state.profile.bio = u.bio;
-        state.profile.avatar = u.avatar || null;
+        if ('avatar' in u) state.profile.avatar = u.avatar || null;
         delete state.profile.pic;
       }
 
@@ -2696,6 +2771,7 @@ var qrcode = function() {
         try {
           const res = await api('/api/sync');
           if (res.user) setAuth(getToken(), res.user);
+          rememberAccount(getToken(), getUser());
           const base = JSON.parse(JSON.stringify(DEFAULT_STATE));
           if (res.state && typeof res.state === 'object') {
             Object.keys(res.state).forEach(k => { base[k] = res.state[k]; });
@@ -2703,6 +2779,7 @@ var qrcode = function() {
           state = normalizeState(base);
           if (res.user) applyUserToProfile(res.user);
           lastSyncedJson = JSON.stringify(serializePersist());
+          lastRemoteJson = JSON.stringify(res.state && typeof res.state === 'object' ? res.state : {});
           admBoot();
           const { business, ...persist } = state;
           localStorage.setItem(STORAGE_KEY, JSON.stringify(persist));
@@ -2718,13 +2795,77 @@ var qrcode = function() {
         }
       }
 
+      // Accounts signed in on this device. Each keeps its own session token; whop_token is the active one.
+      function accountList() {
+        try {
+          const list = JSON.parse(localStorage.getItem('whop_accounts') || '[]');
+          return Array.isArray(list) ? list.filter(a => a && a.token && a.user && a.user.username) : [];
+        } catch { return []; }
+      }
+      function activeUsername() {
+        const u = getUser();
+        return u && u.username ? String(u.username).toLowerCase() : '';
+      }
+      function rememberAccount(token, user) {
+        if (!token || !user || !user.username) return;
+        const key = String(user.username).toLowerCase();
+        const list = accountList();
+        const i = list.findIndex(a => String(a.user.username).toLowerCase() === key);
+        if (i >= 0) list[i] = { token, user }; else list.push({ token, user });
+        localStorage.setItem('whop_accounts', JSON.stringify(list));
+      }
+      function forgetAccount(username) {
+        const key = String(username || '').toLowerCase();
+        localStorage.setItem('whop_accounts', JSON.stringify(accountList().filter(a => String(a.user.username).toLowerCase() !== key)));
+      }
+      // Puts back the account that was active before a failed sign-in or switch. Uses what is already in memory, so no network.
+      function restoreAccount(prev) {
+        if (!prev || !prev.token) return;
+        setAuth(prev.token, prev.user);
+        state = prev.state;
+        status = prev.status;
+        lastSyncedJson = prev.lastSyncedJson;
+        lastRemoteJson = prev.lastRemoteJson;
+        const { business, ...persist } = state;
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(persist));
+      }
+
       // Every sign-in path ends here: clear anything cached from another account, store the session, load the data.
+      // If the new account cannot be loaded, the account that was active before is put back.
       async function finishAuth(res) {
+        const prev = { token: getToken(), user: getUser(), state, status, lastSyncedJson, lastRemoteJson };
         clearLocalAccountData();
         setAuth(res.token, res.user);
-        const ok = await loadOnBoot();
-        if (!ok) throw new Error('Could not load your account. Try again.');
+        let ok;
+        try { ok = await loadOnBoot(); }
+        catch (e) { restoreAccount(prev); throw e; }
+        if (!ok) { restoreAccount(prev); throw new Error('Could not load your account. Try again.'); }
         return res.user;
+      }
+
+      // Moves this device to another account on the list. Saves the current one first.
+      // If the other account cannot be loaded, the current one is put back and an error is thrown.
+      async function switchAccount(username) {
+        const key = String(username || '').toLowerCase();
+        const target = accountList().find(a => String(a.user.username).toLowerCase() === key);
+        if (!target) throw new Error('That account is no longer on this device.');
+        if (target.token === getToken()) return;
+        if (getToken()) {
+          await saveNow();
+          if (status !== 'synced') throw new Error("Couldn't save this account. Check your connection and try again.");
+        }
+        const prev = { token: getToken(), user: getUser(), state, status, lastSyncedJson, lastRemoteJson };
+        setAuth(target.token, target.user);
+        let ok;
+        try { ok = await loadOnBoot(); }
+        catch (e) { restoreAccount(prev); throw new Error("Couldn't reach Whop. Try again."); }
+        if (!ok) {
+          forgetAccount(target.user.username);
+          restoreAccount(prev);
+          throw new Error('That session has expired. Sign in to ' + (target.user.display_name || target.user.username) + ' again.');
+        }
+        localStorage.removeItem('whop_dm_since');
+        return true;
       }
 
       // Create account, step 1: email and password. The server emails a 6-digit code.
@@ -2750,8 +2891,11 @@ var qrcode = function() {
         return finishAuth(res);
       }
 
+      // Signs out the current account only. Other accounts stay on this device.
       async function logout() {
+        const user = getUser();
         try { await api('/api/auth/logout', { method: 'POST', body: '{}' }); } catch (_) {}
+        if (user) forgetAccount(user.username);
         await forceSignOut();
       }
 
@@ -2852,7 +2996,8 @@ var qrcode = function() {
       }
 
       return {
-        getUid, getToken, getUser, api, loadOnBoot, saveNow, queueSave,
+        getUid, getToken, getUser, api, loadOnBoot, saveNow, queueSave, accountList, activeUsername, switchAccount, assetUrl,
+        pullLatest: () => withSyncLock(pullInner), setRemoteHook: fn => { remoteHook = fn; },
         signupStart, signupVerify, signupComplete, signupResend, login, logout, forceSignOut, searchUsers, lookupUser, sendTransfer, moveWallet, adminCredit, incomingTransfers, claimTransfers,
         fetchMessages, sendMessage, markMessagesRead, sendTyping, typingStatus, getProfile, getFollowers, getFollowing, followUser, unfollowUser, uploadAvatar, deleteAvatar,
         getStatus: () => status
@@ -4179,8 +4324,8 @@ var qrcode = function() {
             </div>
             <div class="flex-1 grid grid-cols-3 gap-2 text-center pt-1">
               <div><p class="text-[22px] font-bold text-white">${state.businesses.length}</p><p class="text-[14px] text-[#9A9AA0]">created</p></div>
-              <button onclick="setPersonalTab('Followers')" class="text-center"><p class="text-[22px] font-bold text-white">${myStats.loaded ? compactNum(myStats.followers) : '–'}</p><p class="text-[14px] text-[#9A9AA0]">followers</p></button>
-              <button onclick="setPersonalTab('Following')" class="text-center"><p class="text-[22px] font-bold text-white">${myStats.loaded ? compactNum(myStats.following) : '–'}</p><p class="text-[14px] text-[#9A9AA0]">following</p></button>
+              <button onclick="setPersonalTab('Followers')" class="text-center"><p class="text-[22px] font-bold text-white">${profileCountText(state.simFollowerCount, myStats.loaded ? myStats.followers : null)}</p><p class="text-[14px] text-[#9A9AA0]">followers</p></button>
+              <button onclick="setPersonalTab('Following')" class="text-center"><p class="text-[22px] font-bold text-white">${profileCountText(state.simFollowingCount, myStats.loaded ? myStats.following : null)}</p><p class="text-[14px] text-[#9A9AA0]">following</p></button>
             </div>
           </div>
 
@@ -5325,6 +5470,7 @@ async function transferSubmit() {
     // Shows the photo, falling back to initials if it is missing or broken
     function avatarImg(url, initials, cls = 'w-full h-full object-cover', textCls = '') {
       if (!url) return avatarFallbackHTML(cls, initials, textCls);
+      url = WhopCloud.assetUrl(url);
       return `<img src="${escHtml(url)}" alt="" class="${cls} block" data-fb="${escHtml(avatarFallbackHTML(cls, initials, textCls))}" onerror="this.outerHTML=this.dataset.fb" />`;
     }
     function profilePicHTML() {
@@ -5919,7 +6065,25 @@ async function transferSubmit() {
 
     function renderAccountsSheet() {
       const check = ico('<path d="M5 12.5l4.5 4.5L19 7.5"/>', 'w-6 h-6 text-[#4F7DF3]');
-      const email = (state.customers[0] && state.customers[0].email) || '';
+      const activeKey = WhopCloud.activeUsername();
+      const accountRows = WhopCloud.accountList().map(a => {
+        const u = a.user;
+        const isActive = String(u.username).toLowerCase() === activeKey;
+        const label = isActive ? profileName() : (u.display_name || u.username);
+        const avatar = isActive
+          ? profilePicHTML()
+          : `<span class="text-[18px] font-medium text-white">${escHtml(String(label).charAt(0).toUpperCase())}</span>`;
+        const onTap = isActive ? "closeModal(); switchMode('personal');" : `chooseAccount('${escHtml(u.username)}')`;
+        return `
+          <button onclick="${onTap}" class="w-full flex items-center gap-4 px-3 py-3 rounded-2xl bg-white/[0.04] text-left mb-2">
+            <div class="w-14 h-14 rounded-full bg-[#4B5159] flex items-center justify-center text-[18px] font-medium text-white shrink-0 overflow-hidden">${avatar}</div>
+            <div class="flex-1 min-w-0">
+              <p class="text-[18px] text-white">${escHtml(label)}</p>
+              <p class="text-[15px] text-[#8E8E93] truncate">@${escHtml(u.username)}</p>
+            </div>
+            ${isActive && state.mode === 'personal' ? check : ''}
+          </button>`;
+      }).join('');
       const bizRows = state.businesses.map((b, i) => {
         const total = (b.usd || 0) + (b.btc || 0) + (b.gold || 0);
         const active = state.mode === 'business' && state.activeBiz === i;
@@ -5941,18 +6105,11 @@ async function transferSubmit() {
             <h3 class="text-[22px] font-semibold text-white">Accounts</h3>
           </div>
 
-          <button onclick="closeModal(); switchMode('personal');" class="w-full flex items-center gap-4 px-3 py-3 rounded-2xl bg-white/[0.04] text-left mb-2">
-            <div class="w-14 h-14 rounded-full bg-[#4B5159] flex items-center justify-center text-[18px] font-medium text-white shrink-0 overflow-hidden">${profilePicHTML()}</div>
-            <div class="flex-1 min-w-0">
-              <p class="text-[18px] text-white">${escHtml(profileName())}</p>
-              <p class="text-[15px] text-[#8E8E93] truncate">${escHtml(email)}</p>
-            </div>
-            ${state.mode === 'personal' ? check : ''}
-          </button>
+          ${accountRows}
 
           <div class="border-t border-white/5 mt-3"></div>
 
-          <button onclick="closeModal(); openModal('createBusinessModal');" class="w-full flex items-center gap-4 px-3 py-4 text-left">
+          <button onclick="startAddAccount()" class="w-full flex items-center gap-4 px-3 py-4 text-left">
             <div class="w-14 h-14 rounded-full border border-dashed border-white/25 flex items-center justify-center shrink-0">${ico('<path d="M12 5v14M5 12h14"/>', 'w-6 h-6 text-white')}</div>
             <span class="text-[18px] text-white">Add account</span>
           </button>
@@ -8028,9 +8185,18 @@ function storefrontSVG() {
       return simRealName() + ' ' + String(Math.floor(Math.random() * 900 + 100));
     }
 
+    // Returns null when the input holds no digits, so the admin can show "Enter a number".
     function simParseCount(raw) {
-      const n = parseInt(String(raw).replace(/[^0-9]/g, ''), 10);
-      return Number.isFinite(n) && n >= 0 ? n : 0;
+      const digits = String(raw).replace(/[^0-9]/g, '');
+      if (!digits) return null;
+      const n = parseInt(digits, 10);
+      return Number.isFinite(n) ? n : null;
+    }
+    // Admin-set count wins; otherwise the real server count; dash only when neither exists.
+    function profileCountText(simValue, realValue) {
+      if (simValue != null) return compactNum(simValue);
+      if (realValue != null) return compactNum(realValue);
+      return '–';
     }
 
     // ---------- ADD PRODUCT SHEET ----------
@@ -9999,6 +10165,7 @@ function storefrontSVG() {
     let gateTimer = null;
     let appUnlocked = false;
     let gateBusy = false;
+    let gateAdding = false; // true while "Add account" is open over the app
     let gateDraft = { email: '', pendingToken: '' };
 
     function gateShow(html) {
@@ -10051,27 +10218,34 @@ function storefrontSVG() {
             ${GATE_SLIDES.map((s, i) => `<img class="gate-item" data-i="${i}" src="${GATE_ART[s.art]}" alt="" draggable="false" />`).join('')}
           </div>
           <h1 class="mt-8 text-center text-[34px] leading-[1.2] font-semibold">
-            Your <span id="gate-word-wrap" class="gate-word-wrap inline-block relative overflow-hidden align-bottom text-[#F24E1E]"><span class="gate-word absolute left-0 top-0 whitespace-nowrap">${GATE_SLIDES[0].word}</span></span><br />all in one place
+            Your <span id="gate-word-wrap" class="gate-word-wrap inline-block relative align-bottom text-[#F24E1E]"><span class="gate-word absolute left-0 top-0 whitespace-nowrap">${GATE_SLIDES[0].word}</span></span><br />all in one place
           </h1>
         </div>
         <div class="space-y-3">
           <button onclick="gateSignupEmail()" class="${GATE_BTN}">Create account</button>
           <button onclick="gateSignin()" class="${GATE_BTN_LIGHT}">Sign in</button>
-        </div>`, null));
+        </div>`, gateAdding ? 'cancelAddAccount()' : null));
       gateStartCarousel();
     }
 
     const GATE_INTERVAL = 3200;
     const GATE_STEP = 124; // px from the centre piece to each side piece
+    // Sizes the headline slot to the word showing now. Runs again once the web font has loaded,
+    // since the first measurement can happen while the fallback font is still in use.
+    function gateMeasureWrap() {
+      const wrap = document.getElementById('gate-word-wrap');
+      if (!wrap) return;
+      const current = wrap.querySelector('.gate-word:not(.gate-word-out)');
+      if (!current) return;
+      wrap.style.height = '1.2em';
+      wrap.style.lineHeight = '1.2em';
+      wrap.style.width = current.offsetWidth + 'px';
+    }
     function gateStartCarousel() {
       clearInterval(gateTimer);
       gateIdx = 0;
-      const wrap = document.getElementById('gate-word-wrap');
-      if (wrap) {
-        wrap.style.height = '1.2em';
-        wrap.style.lineHeight = '1.2em';
-        wrap.style.width = wrap.querySelector('.gate-word').offsetWidth + 'px';
-      }
+      gateMeasureWrap();
+      if (document.fonts && document.fonts.ready) document.fonts.ready.then(gateMeasureWrap);
       gatePlace(0, false);
       gateAttachSwipe();
       gateStartTimer();
@@ -10267,6 +10441,7 @@ function storefrontSVG() {
     // ----- Opening and closing the gate -----
     function unlockApp() {
       appUnlocked = true;
+      gateAdding = false;
       gateDraft = { email: '', pendingToken: '' };
       const g = document.getElementById('auth-gate');
       g.classList.add('hidden');
@@ -10292,10 +10467,50 @@ function storefrontSVG() {
       }
     }
 
+    // Accounts sheet: "Add account". Saves the current account, then opens sign in / create account over the app.
+    async function startAddAccount() {
+      closeModal();
+      await WhopCloud.saveNow();
+      if (WhopCloud.getStatus() !== 'synced') return showToast("Couldn't save this account. Check your connection and try again.", 'info');
+      appUnlocked = false;
+      gateAdding = true;
+      gateWelcome();
+    }
+    // Back out of adding an account: the current account is still signed in, so return to the app.
+    function cancelAddAccount() {
+      gateAdding = false;
+      unlockApp();
+    }
+
+    function resetPerAccountCaches() {
+      myStats = { followers: 0, following: 0, loaded: false };
+      myFollowLists = { followers: null, following: null };
+    }
+
+    // Accounts sheet: tapping a signed-in account makes it the active one.
+    async function chooseAccount(username) {
+      closeModal();
+      appUnlocked = false;
+      gateLoading();
+      try {
+        await WhopCloud.switchAccount(username);
+        resetPerAccountCaches();
+        unlockApp();
+      } catch (e) {
+        if (WhopCloud.getToken()) unlockApp(); else gateWelcome();
+        showToast(e.message || 'Could not switch accounts', 'info');
+      }
+    }
+
+    // Signs out the current account. If other accounts are on this device, one of them becomes active.
     async function signOutApp() {
+      const wasSignedIn = !!WhopCloud.getUser();
       await WhopCloud.logout();
       closeModal();
       appUnlocked = false;
+      resetPerAccountCaches();
+      const next = wasSignedIn ? WhopCloud.accountList()[0] : null;
+      if (next) return chooseAccount(next.user.username);
       gateWelcome();
     }
 
@@ -10411,6 +10626,23 @@ function storefrontSVG() {
       });
     }
 
+    // ----- Keeping devices in step -----
+    // Another device's change shows here without a reload. While the person is typing or editing, the redraw waits.
+    let pendingRemoteRender = false;
+    function remoteBusy() {
+      const el = document.activeElement;
+      const typing = !!el && ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName);
+      return !appUnlocked || !!editDraft || typing || gateBusy;
+    }
+    function flushRemoteRender() {
+      if (pendingRemoteRender && !remoteBusy()) { pendingRemoteRender = false; safeRender(); }
+    }
+    WhopCloud.setRemoteHook(() => { pendingRemoteRender = true; flushRemoteRender(); });
+    function refreshFromServer() {
+      if (!appUnlocked || remoteBusy()) return;
+      WhopCloud.pullLatest().catch(() => {}).then(flushRemoteRender);
+    }
+
     admBoot();
     syncBalanceLog();
     setTimeout(() => { homeLoaded = true; safeRender(); }, 1400);
@@ -10419,6 +10651,9 @@ function storefrontSVG() {
     window.addEventListener('DOMContentLoaded', () => {
       safeRender();
       bootAuth();
+      setInterval(() => { refreshFromServer(); flushRemoteRender(); }, 15000);
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshFromServer(); });
+      window.addEventListener('focus', refreshFromServer);
       setInterval(() => { if (appUnlocked) pullIncomingPayments(); }, 20000);
       setInterval(() => { if (appUnlocked) pullIncomingMessages(); }, 15000);
       setInterval(() => { if (appUnlocked && state.personalTab === 'Chat') pollTypingStatus(); }, 4000);
