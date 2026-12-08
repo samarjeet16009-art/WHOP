@@ -2571,6 +2571,9 @@ var qrcode = function() {
     };
 
     // Cloudflare Worker + D1 Cloud Sync & Auth
+    let myStats = { followers: 0, following: 0, loaded: false };
+    let myFollowLists = { followers: null, following: null }; // null = still loading
+
     const WhopCloud = (() => {
       const REMOTE_DEFAULT = 'https://whop.samarjeet16009.workers.dev';
       function baseUrl() {
@@ -2612,8 +2615,10 @@ var qrcode = function() {
       let status = 'local';
       let syncTimer = null;
       let loadedOnce = false;
+      let lastSyncedJson = null;
 
       function serializePersist() {
+        if (state.profile) delete state.profile.pic; // photos live on the server now
         const { business, ...persist } = state;
         return persist;
       }
@@ -2623,10 +2628,13 @@ var qrcode = function() {
         clearTimeout(syncTimer);
         try {
           const payload = serializePersist();
+          const json = JSON.stringify(payload);
+          if (json === lastSyncedJson) { status = 'synced'; return; }
           const res = await api('/api/sync', {
             method: 'POST',
             body: JSON.stringify({ state: payload })
           });
+          lastSyncedJson = json;
           if (Array.isArray(res.businesses) && Array.isArray(state.businesses)) {
             res.businesses.forEach((sb, idx) => {
               if (sb && sb.id && state.businesses[idx] && !state.businesses[idx].id) {
@@ -2647,13 +2655,24 @@ var qrcode = function() {
         syncTimer = setTimeout(() => { saveNow(); }, 900);
       }
 
+      // Uploads a profile photo (data URL). Returns the server URL.
+      async function uploadAvatar(dataUrl) {
+        const res = await api('/api/me/avatar', { method: 'POST', body: JSON.stringify({ image: dataUrl }) });
+        return res.avatar || null;
+      }
+      async function deleteAvatar() {
+        const res = await api('/api/me/avatar', { method: 'DELETE' });
+        return res.avatar || null;
+      }
+
       function applyUserToProfile(u) {
         if (!u) return;
         if (!state.profile) state.profile = {};
         if (u.display_name && (!state.profile.name || state.profile.name === 'Username')) state.profile.name = u.display_name;
         if (u.username && (!state.profile.handle || state.profile.handle === 'waxenbin2d')) state.profile.handle = u.username;
         if (u.bio && !state.profile.bio) state.profile.bio = u.bio;
-        if (u.avatar && !state.profile.pic) state.profile.pic = u.avatar;
+        state.profile.avatar = u.avatar || null;
+        delete state.profile.pic;
       }
 
       // The app needs an account. Local storage is only a cache of that account's data.
@@ -2683,6 +2702,7 @@ var qrcode = function() {
           }
           state = normalizeState(base);
           if (res.user) applyUserToProfile(res.user);
+          lastSyncedJson = JSON.stringify(serializePersist());
           admBoot();
           const { business, ...persist } = state;
           localStorage.setItem(STORAGE_KEY, JSON.stringify(persist));
@@ -2810,6 +2830,12 @@ var qrcode = function() {
       async function getProfile(username) {
         return api('/api/users/' + encodeURIComponent(username) + '/profile');
       }
+      async function getFollowers(username) {
+        return api('/api/users/' + encodeURIComponent(username) + '/followers');
+      }
+      async function getFollowing(username) {
+        return api('/api/users/' + encodeURIComponent(username) + '/following');
+      }
       async function followUser(username) {
         return api('/api/follows', { method: 'POST', body: JSON.stringify({ username }) });
       }
@@ -2828,7 +2854,7 @@ var qrcode = function() {
       return {
         getUid, getToken, getUser, api, loadOnBoot, saveNow, queueSave,
         signupStart, signupVerify, signupComplete, signupResend, login, logout, forceSignOut, searchUsers, lookupUser, sendTransfer, moveWallet, adminCredit, incomingTransfers, claimTransfers,
-        fetchMessages, sendMessage, markMessagesRead, sendTyping, typingStatus, getProfile, followUser, unfollowUser,
+        fetchMessages, sendMessage, markMessagesRead, sendTyping, typingStatus, getProfile, getFollowers, getFollowing, followUser, unfollowUser, uploadAvatar, deleteAvatar,
         getStatus: () => status
       };
     })();
@@ -2894,6 +2920,7 @@ var qrcode = function() {
 
     function saveState() {
       try {
+        if (state.profile) delete state.profile.pic;
         roundMoney();
         syncBalanceLog();
         const { business, ...persist } = state;
@@ -3098,11 +3125,46 @@ var qrcode = function() {
       });
     }
 
+    function myUsername() {
+      return (WhopCloud.getUser() || {}).username || '';
+    }
+
+    // Real follower and following counts from the server
+    async function refreshMyStats() {
+      const me = myUsername();
+      if (!me || !WhopCloud.getToken()) return;
+      try {
+        const res = await WhopCloud.getProfile(me);
+        const st = res.stats || {};
+        myStats = { followers: Number(st.followers) || 0, following: Number(st.following) || 0, loaded: true };
+      } catch (_) {}
+      if (['Profile', 'Followers', 'Following'].includes(state.personalTab)) render();
+    }
+
+    // Real followers or following list from the server
+    async function refreshMyFollowList(kind) {
+      const me = myUsername();
+      if (!me || !WhopCloud.getToken()) { myFollowLists[kind] = []; render(); return; }
+      try {
+        const res = kind === 'followers' ? await WhopCloud.getFollowers(me) : await WhopCloud.getFollowing(me);
+        myFollowLists[kind] = Array.isArray(res.users) ? res.users : [];
+      } catch (e) {
+        myFollowLists[kind] = myFollowLists[kind] || [];
+        showToast((e && e.message) || 'Could not load list', 'error');
+      }
+      if (state.personalTab === (kind === 'followers' ? 'Followers' : 'Following')) render();
+    }
+
     function setPersonalTab(tab) {
       resetOverlays();
       state.personalTab = tab;
       saveState();
+      if (tab === 'Followers') myFollowLists.followers = null;
+      if (tab === 'Following') myFollowLists.following = null;
       render();
+      if (tab === 'Profile') refreshMyStats();
+      if (tab === 'Followers') refreshMyFollowList('followers');
+      if (tab === 'Following') refreshMyFollowList('following');
     }
 
     function setBusinessTab(tab) {
@@ -3513,7 +3575,7 @@ var qrcode = function() {
         return `<div class="${boxCls} rounded-full bg-white flex items-center justify-center overflow-hidden shrink-0"><img src="${VERYTHWER_LOGO}" alt="Team Whop" class="w-9 h-9 object-contain" /></div>`;
       }
       if (ch.avatar) {
-        return `<img src="${escHtml(ch.avatar)}" alt="${escHtml(ch.name || 'User')}" class="${boxCls} rounded-full object-cover shrink-0 bg-[#2C2C30]" />`;
+        return avatarImg(ch.avatar, (ch.name || ch.handle || 'U').slice(0, 2).toUpperCase(), `${boxCls} rounded-full object-cover shrink-0 bg-[#2C2C30]`, textCls);
       }
       return `<div class="${boxCls} rounded-full bg-[#2C2C30] flex items-center justify-center ${textCls} font-semibold text-white shrink-0">${escHtml((ch.name || ch.handle || 'U').slice(0, 2).toUpperCase())}</div>`;
     }
@@ -3556,7 +3618,7 @@ var qrcode = function() {
           handle: cleanHandle,
           avatar: avatar || null,
           verified: !!verified,
-          online: true,
+          online: false,
           unread: 0,
           messages: []
         };
@@ -3594,7 +3656,7 @@ var qrcode = function() {
             msg.id = saved.id;
             msg.ts = saved.created_at || msg.ts;
             if (saved.peer_display_name) ch.name = saved.peer_display_name;
-            if (saved.peer_avatar) ch.avatar = saved.peer_avatar;
+            if ('peer_avatar' in saved) ch.avatar = saved.peer_avatar || null;
             saveState();
           }
         }).catch(e => {
@@ -3635,7 +3697,7 @@ var qrcode = function() {
               handle: peer,
               avatar: m.peer_avatar || null,
               verified: false,
-              online: true,
+              online: false,
               unread: 0,
               messages: []
             };
@@ -3643,7 +3705,7 @@ var qrcode = function() {
             changed = true;
           } else {
             if (m.peer_display_name && ch.name !== m.peer_display_name) { ch.name = m.peer_display_name; changed = true; }
-            if (m.peer_avatar && ch.avatar !== m.peer_avatar) { ch.avatar = m.peer_avatar; changed = true; }
+            if ('peer_avatar' in m && (ch.avatar || null) !== (m.peer_avatar || null)) { ch.avatar = m.peer_avatar || null; changed = true; }
           }
           if (!ch.messages.some(x => x.id === m.id)) {
             const d = new Date(m.created_at || Date.now());
@@ -4117,8 +4179,8 @@ var qrcode = function() {
             </div>
             <div class="flex-1 grid grid-cols-3 gap-2 text-center pt-1">
               <div><p class="text-[22px] font-bold text-white">${state.businesses.length}</p><p class="text-[14px] text-[#9A9AA0]">created</p></div>
-              <button onclick="setPersonalTab('Followers')" class="text-center"><p class="text-[22px] font-bold text-white">${compactNum(state.simFollowerCount || 0)}</p><p class="text-[14px] text-[#9A9AA0]">followers</p></button>
-              <button onclick="setPersonalTab('Following')" class="text-center"><p class="text-[22px] font-bold text-white">${compactNum(state.simFollowingCount != null ? state.simFollowingCount : (state.following || []).length)}</p><p class="text-[14px] text-[#9A9AA0]">following</p></button>
+              <button onclick="setPersonalTab('Followers')" class="text-center"><p class="text-[22px] font-bold text-white">${myStats.loaded ? compactNum(myStats.followers) : '–'}</p><p class="text-[14px] text-[#9A9AA0]">followers</p></button>
+              <button onclick="setPersonalTab('Following')" class="text-center"><p class="text-[22px] font-bold text-white">${myStats.loaded ? compactNum(myStats.following) : '–'}</p><p class="text-[14px] text-[#9A9AA0]">following</p></button>
             </div>
           </div>
 
@@ -4742,7 +4804,7 @@ function payRow(avatar, title, sub, onclick, chevron = false) {
     </button>`;
 }
 const payPersonAv = (initials, avatar) => avatar
-  ? `<img src="${escHtml(avatar)}" alt="${escHtml(initials)}" class="w-12 h-12 rounded-full object-cover shrink-0 bg-[#4B5159]" />`
+  ? avatarImg(avatar, initials, 'w-12 h-12 rounded-full object-cover shrink-0 bg-[#4B5159]')
   : `<span class="w-12 h-12 rounded-full bg-[#4B5159] text-white flex items-center justify-center text-[15px] font-medium shrink-0">${escHtml(initials)}</span>`;
 
 // Shows only the currencies this account holds, e.g. "Bitcoin $1,000,000.00"
@@ -5070,6 +5132,7 @@ async function transferSubmit() {
             personalView: { title: 'Received from ' + from, subtitle: ASSET_NAME[asset], amount, type: 'in' }
           });
           pushNotification({ title: `Payment received: ${formatMoney(amount)}`, body: `From ${from}`, amount, type: 'info' });
+          if (typeof playKaching === 'function') playKaching();
         });
         if (state.seenTransfers.length > 300) state.seenTransfers = state.seenTransfers.slice(-300);
         saveState();
@@ -5177,7 +5240,7 @@ async function transferSubmit() {
       const cloudRows = newMsgCloudHits.map(u => `
         <button data-name="${escHtml(u.display_name || u.username)}" data-handle="${escHtml(u.username)}" data-avatar="${escHtml(u.avatar || '')}" onclick="startDirectMessage(this.dataset.name, this.dataset.handle, false, this.dataset.avatar || null)" class="w-full flex items-center gap-4 py-3 text-left border-b border-white/5">
           ${u.avatar
-            ? `<img src="${escHtml(u.avatar)}" alt="${escHtml(u.display_name || u.username)}" class="w-12 h-12 rounded-full object-cover shrink-0 bg-[#2C2C30]" />`
+            ? avatarImg(u.avatar, (u.username || 'U').slice(0, 2).toUpperCase(), 'w-12 h-12 rounded-full object-cover shrink-0 bg-[#2C2C30]')
             : `<span class="w-12 h-12 rounded-full bg-[#2563EB]/20 text-[#6EA8FF] flex items-center justify-center font-semibold shrink-0">${escHtml((u.username || 'U').slice(0, 2).toUpperCase())}</span>`}
           <span class="flex flex-col flex-1 min-w-0">
             <span class="text-[16px] text-white truncate">${escHtml(u.display_name || u.username)}</span>
@@ -5255,9 +5318,17 @@ async function transferSubmit() {
       return (state.profile && state.profile.handle) || 'waxenbin2d';
     }
 
+    // Initials block used when there is no photo, or when a photo fails to load
+    function avatarFallbackHTML(cls, initials, textCls = '') {
+      return `<div class="${cls.replace('object-cover', '')} flex items-center justify-center font-semibold text-white ${textCls}">${escHtml(initials || '')}</div>`;
+    }
+    // Shows the photo, falling back to initials if it is missing or broken
+    function avatarImg(url, initials, cls = 'w-full h-full object-cover', textCls = '') {
+      if (!url) return avatarFallbackHTML(cls, initials, textCls);
+      return `<img src="${escHtml(url)}" alt="" class="${cls} block" data-fb="${escHtml(avatarFallbackHTML(cls, initials, textCls))}" onerror="this.outerHTML=this.dataset.fb" />`;
+    }
     function profilePicHTML() {
-      const pic = state.profile && state.profile.pic;
-      return pic ? `<img src="${pic}" alt="" style="width:100%;height:100%;object-fit:cover;display:block" />` : escHtml(profileInitials());
+      return avatarImg(state.profile && state.profile.avatar, profileInitials());
     }
 
     function bizHandle() {
@@ -5293,7 +5364,8 @@ async function transferSubmit() {
       if (!file) return;
       compressPic(file, 256, url => {
         captureEditDraft();
-        editDraft.pic = url;
+        editDraft.pic = url;        // preview only
+        editDraft.pendingPic = url; // uploaded when the user taps save
         render();
       });
     }
@@ -5323,7 +5395,9 @@ async function transferSubmit() {
         name: p.name || 'Username',
         handle: p.handle || 'waxenbin2d',
         bio: p.bio || '',
-        pic: p.pic || '',
+        pic: p.avatar || '',
+        pendingPic: null,
+        saving: false,
         prefs: Object.assign({ joined: true, owned: true, earnings: true, location: true }, p.prefs || {})
       };
       setPersonalTab('EditProfile');
@@ -5345,14 +5419,29 @@ async function transferSubmit() {
       render();
     }
 
-    function saveEditProfile() {
+    async function saveEditProfile() {
+      if (!editDraft || editDraft.saving) return;
       captureEditDraft();
+      const draft = editDraft;
+      let avatar = (state.profile && state.profile.avatar) || null;
+      if (draft.pendingPic) {
+        draft.saving = true;
+        render();
+        try {
+          avatar = await WhopCloud.uploadAvatar(draft.pendingPic);
+        } catch (e) {
+          draft.saving = false;
+          render();
+          showToast((e && e.message) || 'Photo upload failed', 'error');
+          return;
+        }
+      }
       state.profile = {
-        name: (editDraft.name || '').trim() || 'Username',
-        handle: (editDraft.handle || '').trim().replace(/^@/, '').replace(/\s+/g, '').toLowerCase() || 'waxenbin2d',
-        bio: editDraft.bio || '',
-        pic: editDraft.pic || '',
-        prefs: { ...editDraft.prefs }
+        name: (draft.name || '').trim() || 'Username',
+        handle: (draft.handle || '').trim().replace(/^@/, '').replace(/\s+/g, '').toLowerCase() || 'waxenbin2d',
+        bio: draft.bio || '',
+        avatar,
+        prefs: { ...draft.prefs }
       };
       saveState();
       editDraft = null;
@@ -5372,12 +5461,12 @@ async function transferSubmit() {
           <div class="flex items-center justify-between px-4 pt-3 pb-4">
             <button onclick="setPersonalTab('Profile')" class="p-1 text-white">${ico(FI.back, 'w-6 h-6')}</button>
             <h1 class="text-[18px] font-semibold text-white">Edit profile</h1>
-            <button onclick="saveEditProfile()" class="w-10 h-10 rounded-full bg-[#1E1E20] flex items-center justify-center text-white">${ico(PI.check, 'w-5 h-5')}</button>
+            <button onclick="saveEditProfile()" ${d.saving ? 'disabled' : ''} class="w-10 h-10 rounded-full bg-[#1E1E20] flex items-center justify-center text-white ${d.saving ? 'opacity-50' : ''}">${ico(PI.check, 'w-5 h-5')}</button>
           </div>
 
           <div class="flex flex-col items-center px-4">
             <label class="w-32 h-32 rounded-full overflow-hidden bg-[#4B5159] flex items-center justify-center text-[36px] text-white cursor-pointer">
-              ${d.pic ? `<img src="${d.pic}" alt="" style="width:100%;height:100%;object-fit:cover;display:block" />` : escHtml(profileInitials(d.name))}
+              ${avatarImg(d.pic, profileInitials(d.name), 'w-full h-full object-cover', 'text-[36px]')}
               <input type="file" accept="image/*" class="hidden" onchange="pfpPicked(this)" />
             </label>
             <p class="mt-3 text-[14px] text-[#8E8E93]">Tap to change photo</p>
@@ -6099,44 +6188,32 @@ async function transferSubmit() {
     }
 
     function renderFollowListPage(kind) {
-      const handle = profileHandle();
       const isFollowers = kind === 'followers';
-      const title = isFollowers ? `${handle}'s followers` : `${handle} is following`;
-      const ids = state.following || [];
+      const from = isFollowers ? 'Followers' : 'Following';
+      const title = isFollowers ? `${profileHandle()}'s followers` : `${profileHandle()} is following`;
       const header = `
         <div class="flex items-center gap-5 px-4 pt-3 pb-5">
           <button onclick="setPersonalTab('Profile')" class="p-1 text-white">${ico(FI.back, 'w-7 h-7')}</button>
-          <h1 class="text-[20px] font-semibold text-white">${title}</h1>
+          <h1 class="text-[20px] font-semibold text-white">${escHtml(title)}</h1>
         </div>`;
-
+      const list = myFollowLists[kind];
       let body;
-      if (isFollowers) {
-        const total = state.simFollowerCount || 0;
-        const shown = Math.min(total, 30);
-        const rows = Array.from({ length: shown }, (_, i) => simNameAt((i * 99991 + 7919) % SIM_SPACE)).map(n => `
-          <div onclick="openUserProfile('sim', ${escHtml(JSON.stringify(String(n)))})" class="flex items-center gap-3 py-3 border-b border-white/5 cursor-pointer">
-            <span class="w-12 h-12 rounded-full bg-[#262629] flex items-center justify-center text-[14px] font-medium text-white shrink-0">${esc(buyerInitials(n))}</span>
-            <div class="flex-1 min-w-0"><p class="text-[16px] text-white truncate">@${esc(handleFromName(n))}</p></div>
-          </div>`).join('');
-        body = total ? `<div class="px-4">${rows}${total > shown ? `<p class="py-4 text-center text-[14px] text-[#8E8E93]">and ${compactNum(total - shown)} more</p>` : ''}</div>` : `
-          <div class="flex flex-col items-center justify-center text-center px-6" style="min-height:560px">
-            <p class="text-[24px] font-semibold text-white">No followers yet</p>
-            <p class="text-[15px] text-[#8E8E93] mt-2">Create a business and come back later</p>
-          </div>`;
-      } else if (ids.length) {
-        body = `<div class="px-4">${POPULAR_USERS.filter(u => ids.includes(u.id)).map(u => `
-          <div onclick="openUserProfile('popular', '${u.id}')" class="flex items-center gap-3 py-3 border-b border-white/5 cursor-pointer">
-            <span class="w-12 h-12 rounded-full flex items-center justify-center text-[14px] font-medium shrink-0" style="background:${u.color};color:${u.text}">${u.initials}</span>
+      if (list === null) {
+        body = `<p class="py-12 text-center text-[15px] text-[#8E8E93]">Loading…</p>`;
+      } else if (list.length) {
+        body = `<div class="px-4">${list.map(u => `
+          <div onclick="openMemberProfile(${escHtml(JSON.stringify(String(u.username || '')))}, '${from}')" class="flex items-center gap-3 py-3 border-b border-white/5 cursor-pointer">
+            ${avatarImg(u.avatar, (u.username || 'U').slice(0, 2).toUpperCase(), 'w-12 h-12 rounded-full object-cover shrink-0 bg-[#262629]')}
             <div class="flex-1 min-w-0">
-              <p class="text-[16px] text-white truncate">${escHtml(u.name)}</p>
-              <p class="text-[14px] text-[#8E8E93] truncate">@${escHtml(u.handle)}</p>
+              <p class="text-[16px] text-white truncate">${escHtml(u.display_name || u.username)}</p>
+              <p class="text-[14px] text-[#8E8E93] truncate">@${escHtml(u.username)}</p>
             </div>
           </div>`).join('')}</div>`;
       } else {
         body = `
           <div class="flex flex-col items-center justify-center text-center px-6" style="min-height:560px">
-            <p class="text-[17px] text-[#8E8E93]">Follow people to see their posts here</p>
-            <button onclick="setPersonalTab('PopularUsers')" class="mt-5 text-[17px] text-[#6EA8FF]">Find people to follow</button>
+            <p class="text-[24px] font-semibold text-white">${isFollowers ? 'No followers yet' : 'Not following anyone yet'}</p>
+            <p class="text-[15px] text-[#8E8E93] mt-2">${isFollowers ? 'Share your profile to get followers' : 'Open someone’s profile and tap Follow'}</p>
           </div>`;
       }
       return `<div class="animate-fade-in">${header}${body}</div>`;
@@ -6341,7 +6418,7 @@ async function transferSubmit() {
             <button onclick="showToast('Profile options are coming soon', 'info')" class="absolute right-4 top-3 p-1 text-white">${ico(ICON.dots, 'w-6 h-6')}</button>
           </div>
           <div class="px-4 -mt-12 relative z-10">
-            <span class="w-24 h-24 rounded-full flex items-center justify-center text-[28px] font-medium border-4 border-[#0E0E0E] overflow-hidden" style="background:${u.color};color:${u.text}">${u.avatar ? `<img src="${escHtml(u.avatar)}" alt="" class="w-full h-full object-cover" />` : escHtml(u.initials)}</span>
+            <span class="w-24 h-24 rounded-full flex items-center justify-center text-[28px] font-medium border-4 border-[#0E0E0E] overflow-hidden" style="background:${u.color};color:${u.text}">${avatarImg(u.avatar, u.initials)}</span>
           </div>
           <div class="px-4 pt-4">
             <h1 class="text-[26px] font-bold text-white tracking-tight">${escHtml(u.name)}</h1>
@@ -6372,9 +6449,7 @@ async function transferSubmit() {
 
       const creations = u.creations || [];
       const tab = u.tab || 'Created';
-      const avatarHTML = u.avatar
-        ? `<img src="${escHtml(u.avatar)}" alt="" class="w-full h-full object-cover" />`
-        : escHtml(u.initials);
+      const avatarHTML = avatarImg(u.avatar, u.initials);
       const joinedLine = u.joined
         ? `<p class="text-[15px] text-[#8E8E93] mt-3">Joined ${escHtml(new Date(u.joined).toLocaleDateString('en-US', { month: 'short', year: 'numeric' }))}</p>`
         : '';
@@ -6399,7 +6474,7 @@ async function transferSubmit() {
             ${back}
             ${share}
           </div>
-          <div class="px-4 -mt-10">
+          <div class="px-4 -mt-10 relative z-10">
             <span class="w-[88px] h-[88px] rounded-full flex items-center justify-center text-[28px] font-semibold border-4 border-[#0E0E0E] overflow-hidden" style="background:${u.color};color:${u.text}">${avatarHTML}</span>
           </div>
           <div class="px-4 pt-3">
@@ -6466,6 +6541,8 @@ async function transferSubmit() {
       try {
         if (want) await WhopCloud.followUser(u.handle);
         else await WhopCloud.unfollowUser(u.handle);
+        myFollowLists.following = null;
+        refreshMyStats();
       } catch (e) {
         if (viewedUser === u) {
           u.isFollowing = !want;
@@ -7640,7 +7717,29 @@ function storefrontSVG() {
         time: formatRelTime(ts)
       });
       if (state.notifications.length > 100) state.notifications.length = 100;
+      try {
+        if (window.WhopNative && typeof window.WhopNative.notify === 'function') {
+          window.WhopNative.notify(title, body || '');
+        } else if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          new Notification(title, { body: body || '' });
+        }
+      } catch (_) {}
+      if (/^(New sale:|Payment received:)/.test(String(title || '')) && typeof playKaching === 'function') {
+        try { playKaching(); } catch (_) {}
+      }
     }
+
+    function requestNotifPermissionOnce() {
+      try {
+        if (window.WhopNative && typeof window.WhopNative.requestPermission === 'function') {
+          window.WhopNative.requestPermission();
+        }
+        if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+          Notification.requestPermission().catch(() => {});
+        }
+      } catch (_) {}
+    }
+    document.addEventListener('pointerdown', requestNotifPermissionOnce, { once: true });
 
     const SAMPLE_BUYERS = [
       { initials: 'RI', name: 'richard89', display: 'Richard', email: 'richard89@gmail.com' },
@@ -10322,7 +10421,13 @@ function storefrontSVG() {
       bootAuth();
       setInterval(() => { if (appUnlocked) pullIncomingPayments(); }, 20000);
       setInterval(() => { if (appUnlocked) pullIncomingMessages(); }, 15000);
-      setInterval(() => { if (appUnlocked) pollTypingStatus(); }, 2000);
+      setInterval(() => { if (appUnlocked && state.personalTab === 'Chat') pollTypingStatus(); }, 4000);
+      setInterval(() => {
+        if (!appUnlocked) return;
+        if (['Profile', 'Followers', 'Following'].includes(state.personalTab)) refreshMyStats();
+        if (state.personalTab === 'Followers') refreshMyFollowList('followers');
+        if (state.personalTab === 'Following') refreshMyFollowList('following');
+      }, 30000);
     });
   </script>
 </body>
