@@ -2519,10 +2519,7 @@ var qrcode = function() {
         settings: { ...DEFAULT_BIZ_SETTINGS }
       },
       businesses: [],
-      products: [
-        { id: 'prod_1', name: 'VIP Inner Circle Access', price: 49.00, sales: 0, type: 'Subscription' },
-        { id: 'prod_2', name: 'Digital Masterclass Bundle', price: 129.00, sales: 0, type: 'One-time' }
-      ],
+      products: [],
       personalActivity: [],
       balanceLog: [{ t: 0, v: 0 }],
       totalLog: [{ t: 0, v: 0 }],
@@ -2782,6 +2779,17 @@ var qrcode = function() {
         } catch (_) {}
       }
 
+      // Profile of any member: counts, follow state, and what they've created
+      async function getProfile(username) {
+        return api('/api/users/' + encodeURIComponent(username) + '/profile');
+      }
+      async function followUser(username) {
+        return api('/api/follows', { method: 'POST', body: JSON.stringify({ username }) });
+      }
+      async function unfollowUser(username) {
+        return api('/api/follows/' + encodeURIComponent(username), { method: 'DELETE' });
+      }
+
       // Typing indicator: tell the other person we're typing, and ask whether they're typing to us.
       async function sendTyping(toUsername) {
         return api('/api/messages/typing', { method: 'POST', body: JSON.stringify({ to_username: toUsername }) });
@@ -2793,7 +2801,7 @@ var qrcode = function() {
       return {
         getUid, getToken, getUser, api, loadOnBoot, saveNow, queueSave,
         signupStart, signupVerify, signupComplete, signupResend, login, logout, forceSignOut, searchUsers, lookupUser, sendTransfer, incomingTransfers, claimTransfers,
-        fetchMessages, sendMessage, markMessagesRead, sendTyping, typingStatus,
+        fetchMessages, sendMessage, markMessagesRead, sendTyping, typingStatus, getProfile, followUser, unfollowUser,
         getStatus: () => status
       };
     })();
@@ -4687,7 +4695,13 @@ async function flowPickOutsider(name) {
   flowChoose({ type: 'outsider', name: user.username, display: user.display_name || user.username });
 }
 // ---------- send: pick the account to send from, then who to send to ----------
-function payFromPick(prefix) { flow.src = prefix; flowGo('pay-to'); }
+function payFromPick(prefix) {
+  flow.src = prefix;
+  const hasUsd = getBal(acctId(prefix, 'usd')) > 0;
+  const held = ['btc', 'gold'].find(a => getBal(acctId(prefix, a)) > 0);
+  flow.asset = hasUsd ? 'usd' : (held || 'usd');
+  flowGo('pay-to');
+}
 
 function payRow(avatar, title, sub, onclick, chevron = false) {
   return `
@@ -4704,12 +4718,21 @@ const payPersonAv = (initials, avatar) => avatar
   ? `<img src="${escHtml(avatar)}" alt="${escHtml(initials)}" class="w-12 h-12 rounded-full object-cover shrink-0 bg-[#4B5159]" />`
   : `<span class="w-12 h-12 rounded-full bg-[#4B5159] text-white flex items-center justify-center text-[15px] font-medium shrink-0">${escHtml(initials)}</span>`;
 
+// Shows only the currencies this account holds, e.g. "Bitcoin $1,000,000.00"
+function ownerFundsLine(prefix) {
+  const held = ['usd', 'btc', 'gold']
+    .map(a => ({ a, v: getBal(acctId(prefix, a)) }))
+    .filter(x => x.v > 0)
+    .map(x => `${ASSET_NAME[x.a]} ${formatMoney(x.v)}`);
+  return held.length ? held.join(' · ') : `${ASSET_NAME.usd} ${formatMoney(0)}`;
+}
+
 function payFromStep() {
   const firms = state.businesses.map((b, i) => {
     const p = i === state.activeBiz ? 'business' : 'biz' + i;
-    return payRow(ownerAvatar(p), b.name, formatMoney((b.usd || 0) + (b.btc || 0) + (b.gold || 0)), `payFromPick('${p}')`, true);
+    return payRow(ownerAvatar(p), b.name, ownerFundsLine(p), `payFromPick('${p}')`, true);
   }).join('');
-  const personal = payRow(ownerAvatar('personal'), profileName(), formatMoney(personalTotal()), "payFromPick('personal')", true);
+  const personal = payRow(ownerAvatar('personal'), profileName(), ownerFundsLine('personal'), "payFromPick('personal')", true);
   return `
     ${flowHeader(flowClose, 'Send from')}
     <div class="flex-1 overflow-y-auto pt-2">${firms}${personal}</div>`;
@@ -4802,7 +4825,10 @@ function payAmountStep() {
   const toSub = to.type === 'acct' ? 'Your account' : 'Username';
   const v = flowAmount();
   const chips = ['usd', 'btc', 'gold'].map(a => `
-    <button onclick="flowSetAsset('${a}')" class="px-3.5 py-1.5 rounded-full text-[13px] font-medium ${a === asset ? 'bg-[#2563EB] text-white' : 'bg-[#2A2A2D] text-white/80'}">${ASSET_NAME[a]}</button>`).join('');
+    <button onclick="flowSetAsset('${a}')" class="px-3.5 py-1.5 rounded-2xl text-[13px] font-medium leading-tight ${a === asset ? 'bg-[#2563EB] text-white' : 'bg-[#2A2A2D] text-white/80'}">
+      <span class="block">${ASSET_NAME[a]}</span>
+      <span class="block text-[11px] opacity-80">${formatMoney(getBal(acctId(flow.src, a)))}</span>
+    </button>`).join('');
   return `
     ${flowHeader(flowBackTo('pay-to'), 'Pay')}
     <div class="flex flex-col items-center shrink-0">
@@ -4916,7 +4942,7 @@ async function paySubmit() {
     if (res.error) return showToast(res.error, 'error');
     msg = `Paid ${formatMoney(v)} ${ASSET_NAME[asset]} to ${ownerName(toId)}`;
   } else {
-    if (v > getBal(fromId) + 0.001) return showToast('Not enough ' + ASSET_NAME[asset] + ' in ' + ownerName(fromId), 'error');
+    if (v > getBal(fromId) + 0.001) return showToast(`Not enough ${ASSET_NAME[asset]} in ${acctName(fromId)}. Balance: ${formatMoney(getBal(fromId))}. Pick another currency above.`, 'error');
     if (!WhopCloud.getToken()) return showToast('Sign in to send money', 'error');
     if (flow.busy) return;
     flow.busy = true;
@@ -6110,21 +6136,41 @@ function transferSubmit() {
       if (!ch || !ch.handle || ch.id === 'team_whop') return;
       openMemberProfile(ch.handle);
     }
-    async function openMemberProfile(handle) {
-      const ch = (state.chats || []).find(c => c.handle === handle);
-      const name = (ch && ch.name) || handle;
-      viewedUser = { kind: 'member', handle, name, initials: profileInitials(name), color: '#262629', text: '#FFFFFF', avatar: (ch && ch.avatar) || null, bio: '', by: '', more: 0, from: 'Messages' };
+    async function openMemberProfile(handle, from = 'Messages') {
+      const clean = String(handle || '').toLowerCase();
+      viewedUser = {
+        kind: 'member', handle: clean, name: clean, initials: profileInitials(clean),
+        color: '#262629', text: '#FFFFFF', avatar: null, bio: '', joined: 0,
+        followers: 0, following: 0, isFollowing: false, isMe: false, verified: false,
+        creations: [], tab: 'Created', loading: true, missing: false, from
+      };
       setPersonalTab('UserProfile');
       try {
-        const u = await WhopCloud.lookupUser(handle);
-        if (viewedUser && viewedUser.kind === 'member' && viewedUser.handle === handle) {
-          viewedUser.name = u.display_name || u.username || viewedUser.name;
-          viewedUser.initials = profileInitials(viewedUser.name);
-          viewedUser.avatar = u.avatar || viewedUser.avatar;
-          viewedUser.bio = u.bio || '';
-          if (state.personalTab === 'UserProfile') render();
+        const res = await WhopCloud.getProfile(clean);
+        if (!viewedUser || viewedUser.kind !== 'member' || viewedUser.handle !== clean) return;
+        const p = res.user || {};
+        const st = res.stats || {};
+        Object.assign(viewedUser, {
+          name: p.display_name || p.username || clean,
+          avatar: p.avatar || null,
+          bio: p.bio || '',
+          joined: Number(p.joined_at) || 0,
+          verified: !!p.verified,
+          followers: Number(st.followers) || 0,
+          following: Number(st.following) || 0,
+          isFollowing: !!res.is_following,
+          isMe: !!res.is_me,
+          creations: Array.isArray(res.creations) ? res.creations : [],
+          loading: false
+        });
+        viewedUser.initials = profileInitials(viewedUser.name);
+      } catch (_) {
+        if (viewedUser && viewedUser.handle === clean) {
+          viewedUser.loading = false;
+          viewedUser.missing = true;
         }
-      } catch (_) {}
+      }
+      if (state.personalTab === 'UserProfile') render();
     }
 
     // Typing indicator. We send at most one "typing" ping every 2 seconds while the box has text.
@@ -6215,6 +6261,7 @@ function transferSubmit() {
     function renderUserProfilePage() {
       const u = viewedUser;
       if (u && u.kind === 'buyer') return renderBuyerProfile(u);
+      if (u && u.kind === 'member') return renderMemberProfile(u);
       if (!u) {
         return `
           <div class="px-4 pt-3 animate-fade-in">
@@ -6245,6 +6292,129 @@ function transferSubmit() {
             <div class="mt-6">${followBtn}</div>
           </div>
         </div>`;
+    }
+
+    // Profile of another person: header, counts, follow / message / pay, and what they've created
+    function renderMemberProfile(u) {
+      const back = `<button onclick="setPersonalTab('${u.from}')" class="absolute left-4 top-3 p-1 text-white">${ico(ICON.back, 'w-6 h-6')}</button>`;
+      const shareIcon = '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.6 13.5l6.8 4M15.4 6.5l-6.8 4"/>';
+      const share = `<button onclick="shareMemberProfile()" class="absolute right-4 top-3 p-1 text-white">${ico(shareIcon, 'w-6 h-6')}</button>`;
+
+      if (u.loading) {
+        return `<div class="relative min-h-[640px] animate-fade-in">${back}<p class="px-4 pt-24 text-[17px] text-[#8E8E93]">Loading profile…</p></div>`;
+      }
+      if (u.missing) {
+        return `
+          <div class="px-4 pt-3 animate-fade-in">
+            <button onclick="setPersonalTab('${u.from}')" class="p-1 text-white">${ico(FI.back, 'w-7 h-7')}</button>
+            <p class="text-[17px] text-[#8E8E93] mt-6">This profile is no longer available.</p>
+          </div>`;
+      }
+
+      const creations = u.creations || [];
+      const tab = u.tab || 'Created';
+      const avatarHTML = u.avatar
+        ? `<img src="${escHtml(u.avatar)}" alt="" class="w-full h-full object-cover" />`
+        : escHtml(u.initials);
+      const joinedLine = u.joined
+        ? `<p class="text-[15px] text-[#8E8E93] mt-3">Joined ${escHtml(new Date(u.joined).toLocaleDateString('en-US', { month: 'short', year: 'numeric' }))}</p>`
+        : '';
+      const bioLine = u.bio ? `<p class="text-[16px] text-[#C7C7CC] mt-4 leading-snug">${escHtml(u.bio)}</p>` : '';
+      const actions = u.isMe
+        ? `<button onclick="setPersonalTab('EditProfile')" class="w-full rounded-xl py-3 text-[16px] font-semibold bg-[#262629] text-white">Edit profile</button>`
+        : `<div class="grid grid-cols-2 gap-2.5">
+             <button onclick="toggleMemberFollow()" class="rounded-xl py-3 text-[16px] font-semibold ${u.isFollowing ? 'bg-[#262629] text-white' : 'bg-[#2563EB] text-white'}">${u.isFollowing ? 'Following' : 'Follow'}</button>
+             <button onclick="startMemberChat()" class="rounded-xl py-3 text-[16px] font-semibold bg-[#262629] text-white">Message</button>
+           </div>
+           <button onclick="payMember()" class="mt-2.5 w-full rounded-xl py-3 text-[16px] font-semibold bg-[#262629] text-white">Pay</button>`;
+      const tabBtn = (id, label) => `<button onclick="setMemberTab('${id}')" class="flex-1 py-3 text-[16px] font-medium ${tab === id ? 'text-white border-b-2 border-[#2563EB]' : 'text-[#8E8E93]'}">${label}</button>`;
+      const emptyNote = msg => `<p class="py-12 text-center text-[15px] text-[#8E8E93]">${msg}</p>`;
+      const list = tab === 'Created'
+        ? (creations.length ? creations.map((c, i) => memberCreationRow(c, i)).join('') : emptyNote('No creations yet'))
+        : emptyNote('Not joined any communities yet');
+      const fmt = n => (Number(n) || 0).toLocaleString('en-US');
+
+      return `
+        <div class="relative min-h-[640px] animate-fade-in">
+          <div class="relative h-[96px] bg-gradient-to-b from-[#2A2A2D] to-[#141416]">
+            ${back}
+            ${share}
+          </div>
+          <div class="px-4 -mt-10">
+            <span class="w-[88px] h-[88px] rounded-full flex items-center justify-center text-[28px] font-semibold border-4 border-[#0E0E0E] overflow-hidden" style="background:${u.color};color:${u.text}">${avatarHTML}</span>
+          </div>
+          <div class="px-4 pt-3">
+            <h1 class="text-[24px] font-bold text-white flex items-center gap-2">${escHtml(u.name)}${u.verified ? ico(ICON.verified, 'w-5 h-5') : ''}</h1>
+            <p class="text-[16px] text-[#8E8E93]">@${escHtml(u.handle)}</p>
+            <div class="flex gap-7 mt-4">
+              <div><p class="text-[20px] font-bold text-white">${fmt(creations.length)}</p><p class="text-[14px] text-[#8E8E93]">created</p></div>
+              <div><p class="text-[20px] font-bold text-white">${fmt(u.followers)}</p><p class="text-[14px] text-[#8E8E93]">followers</p></div>
+              <div><p class="text-[20px] font-bold text-white">${fmt(u.following)}</p><p class="text-[14px] text-[#8E8E93]">following</p></div>
+            </div>
+            ${joinedLine}
+            ${bioLine}
+            <div class="mt-5">${actions}</div>
+          </div>
+          <div class="mt-6 flex border-b border-white/10">${tabBtn('Created', 'Created')}${tabBtn('Joined', 'Joined')}</div>
+          <div class="px-4">${list}</div>
+        </div>`;
+    }
+
+    function memberCreationRow(c, i) {
+      const pal = BIZ_PALETTE[i % BIZ_PALETTE.length];
+      const initial = escHtml(String(c.name || '?').charAt(0).toUpperCase());
+      return `
+        <div class="flex items-center gap-4 py-4 border-b border-white/5">
+          <div class="w-16 h-16 rounded-2xl flex items-center justify-center text-[22px] font-semibold shrink-0" style="background:${pal.color};color:${pal.textColor}">${initial}</div>
+          <div class="min-w-0">
+            <p class="text-[17px] font-semibold text-white truncate">${escHtml(c.name)}</p>
+            <p class="text-[14px] text-[#8E8E93] mt-1">${escHtml(c.type || 'Product')} · ${formatMoney(Number(c.price) || 0)} · ${Number(c.sales) || 0} sales</p>
+          </div>
+        </div>`;
+    }
+
+    function setMemberTab(tab) {
+      if (!viewedUser || viewedUser.kind !== 'member') return;
+      viewedUser.tab = tab;
+      render();
+    }
+    function startMemberChat() {
+      const u = viewedUser;
+      if (u && u.kind === 'member') startDirectMessage(u.handle, u.handle);
+    }
+    function payMember() {
+      const u = viewedUser;
+      if (!u || u.kind !== 'member' || u.isMe) return;
+      openFlow('send');
+      flowPickOutsider(u.handle);
+    }
+    function shareMemberProfile() {
+      const u = viewedUser;
+      if (!u) return;
+      const link = `${location.origin}/@${u.handle}`;
+      navigator.clipboard.writeText(link)
+        .then(() => showToast('Profile link copied'))
+        .catch(() => showToast(link, 'info'));
+    }
+    async function toggleMemberFollow() {
+      const u = viewedUser;
+      if (!u || u.kind !== 'member' || u.isMe) return;
+      if (!WhopCloud.getToken()) return showToast('Sign in to follow people', 'error');
+      const want = !u.isFollowing;
+      u.isFollowing = want;
+      u.followers = Math.max(0, u.followers + (want ? 1 : -1));
+      render();
+      try {
+        if (want) await WhopCloud.followUser(u.handle);
+        else await WhopCloud.unfollowUser(u.handle);
+      } catch (e) {
+        if (viewedUser === u) {
+          u.isFollowing = !want;
+          u.followers = Math.max(0, u.followers + (want ? -1 : 1));
+          render();
+        }
+        showToast(e.message || 'Could not update follow', 'error');
+      }
     }
 
     function renderPersonalNav() {
