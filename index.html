@@ -124,6 +124,11 @@
     .gate-word-out { animation: gateWordOut .5s cubic-bezier(.2,.7,.2,1) both; }
     @keyframes gateWordIn { from { opacity: 0; transform: translateY(100%); } to { opacity: 1; transform: translateY(0); } }
     @keyframes gateWordOut { from { opacity: 1; transform: translateY(0); } to { opacity: 0; transform: translateY(-100%); } }
+    .typing-dots { display: inline-flex; gap: 3px; margin-left: 5px; vertical-align: middle; }
+    .typing-dots i { width: 4px; height: 4px; border-radius: 50%; background: #34C759; display: inline-block; animation: typingBounce 1.2s infinite ease-in-out; }
+    .typing-dots i:nth-child(2) { animation-delay: .15s; }
+    .typing-dots i:nth-child(3) { animation-delay: .3s; }
+    @keyframes typingBounce { 0%, 60%, 100% { transform: translateY(0); opacity: .4; } 30% { transform: translateY(-3px); opacity: 1; } }
   </style>
 </head>
 <body class="bg-[#0E0E0E] m-0 p-0">
@@ -2777,10 +2782,18 @@ var qrcode = function() {
         } catch (_) {}
       }
 
+      // Typing indicator: tell the other person we're typing, and ask whether they're typing to us.
+      async function sendTyping(toUsername) {
+        return api('/api/messages/typing', { method: 'POST', body: JSON.stringify({ to_username: toUsername }) });
+      }
+      async function typingStatus(peerUsername) {
+        return api('/api/messages/typing?peer=' + encodeURIComponent(peerUsername));
+      }
+
       return {
         getUid, getToken, getUser, api, loadOnBoot, saveNow, queueSave,
         signupStart, signupVerify, signupComplete, signupResend, login, logout, forceSignOut, searchUsers, lookupUser, sendTransfer, incomingTransfers, claimTransfers,
-        fetchMessages, sendMessage, markMessagesRead,
+        fetchMessages, sendMessage, markMessagesRead, sendTyping, typingStatus,
         getStatus: () => status
       };
     })();
@@ -3721,13 +3734,13 @@ var qrcode = function() {
         <div class="flex flex-col h-full w-full min-h-0 animate-fade-in">
           <div class="shrink-0 px-4 py-3 bg-[#0E0E0E] border-b border-[#1E1E20] flex items-center gap-3">
             <button onclick="setPersonalTab('Messages')" class="p-1 text-white">${ico(FI.back, 'w-6 h-6')}</button>
-            <div class="relative shrink-0">
+            <div class="relative shrink-0 cursor-pointer" onclick="openChatPeerProfile()">
               ${avatar}
               <span class="absolute bottom-0 right-0 w-4 h-4 rounded-full ${ch.online ? 'bg-[#34C759]' : 'bg-[#3A3A3C]'} border-2 border-[#0E0E0E]"></span>
             </div>
-            <div class="flex-1 min-w-0">
+            <div class="flex-1 min-w-0 cursor-pointer" onclick="openChatPeerProfile()">
               <p class="text-[17px] font-semibold text-white leading-tight flex items-center gap-1.5">${escHtml(ch.name)} ${ch.verified ? ico(ICON.verified, 'w-4 h-4') : ''}</p>
-              <p class="text-[14px] text-[#8E8E93]">${ch.online ? 'Online' : 'Offline'}</p>
+              <p id="chat-status" class="text-[14px] text-[#8E8E93]">${ch.online ? 'Online' : 'Offline'}</p>
             </div>
             <button onclick="openChatThread('${escHtml(ch.id)}'); showToast('Marked as read', 'info')" class="p-1 text-white/90">
               <svg class="w-6 h-6" fill="currentColor" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
@@ -3740,7 +3753,7 @@ var qrcode = function() {
           </div>
 
           <div class="shrink-0 bg-[#0E0E0E] border-t border-[#1E1E20] px-3 py-3 flex items-center gap-2.5">
-            <input id="chat-compose-input" type="text" placeholder="Write a message..." onkeydown="if(event.key==='Enter') sendChatMessage()" class="flex-1 bg-[#1C1C1E] rounded-full px-5 py-3 text-[16px] text-white placeholder:text-[#8E8E93] focus:outline-none focus:ring-1 focus:ring-[#4F7DF3]" />
+            <input id="chat-compose-input" oninput="chatTypingInput()" type="text" placeholder="Write a message..." onkeydown="if(event.key==='Enter') sendChatMessage()" class="flex-1 bg-[#1C1C1E] rounded-full px-5 py-3 text-[16px] text-white placeholder:text-[#8E8E93] focus:outline-none focus:ring-1 focus:ring-[#4F7DF3]" />
             <button onclick="sendChatMessage()" class="w-11 h-11 rounded-full bg-[#2563EB] hover:bg-[#1D4ED8] text-white flex items-center justify-center shrink-0 transition" aria-label="Send message">
               <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M13 5l7 7-7 7"/></svg>
             </button>
@@ -4457,12 +4470,10 @@ function allAccountIds() {
 function firmActivity() {
   return state.activity.filter(a => a.scope !== 'personal' && (!a.firms || a.firms.includes(state.activeBiz)));
 }
-// Inside one owner (username or a firm) any asset converts into any other.
-// Between owners, only the same asset moves.
+// Any two different accounts can receive a transfer. Bitcoin and gold are held at dollar
+// value, so moving between assets is 1:1.
 function transferAllowed(from, to) {
-  if (!from || !to || from === to) return false;
-  if (ownerKey(from) === ownerKey(to)) return true;
-  return acctAsset(from) === acctAsset(to);
+  return !!from && !!to && from !== to;
 }
 
 // ---------- flow helpers ----------
@@ -4833,7 +4844,7 @@ function postTx(rec) {
 // Moves money between two accounts of the same asset or inside one owner.
 function moveMoney(fromId, toId, v, kind) {
   if (!transferAllowed(fromId, toId)) return { error: 'That move is not allowed' };
-  if (v > getBal(fromId) + 0.001) return { error: 'Not enough ' + ASSET_NAME[acctAsset(fromId)] + ' in ' + ownerName(fromId) };
+  if (v > getBal(fromId) + 0.001) return { error: 'Not enough in ' + acctName(fromId) + '. Balance: ' + formatMoney(getBal(fromId)) };
 
   const pay = kind === 'pay';
   const fromP = acctPrefix(fromId) === 'personal';
@@ -6093,6 +6104,59 @@ function transferSubmit() {
       setPersonalTab('UserProfile');
     }
 
+    // Profile of someone you message: opened from the chat header
+    function openChatPeerProfile() {
+      const ch = (state.chats || []).find(c => c.id === state.activeChatId);
+      if (!ch || !ch.handle || ch.id === 'team_whop') return;
+      openMemberProfile(ch.handle);
+    }
+    async function openMemberProfile(handle) {
+      const ch = (state.chats || []).find(c => c.handle === handle);
+      const name = (ch && ch.name) || handle;
+      viewedUser = { kind: 'member', handle, name, initials: profileInitials(name), color: '#262629', text: '#FFFFFF', avatar: (ch && ch.avatar) || null, bio: '', by: '', more: 0, from: 'Messages' };
+      setPersonalTab('UserProfile');
+      try {
+        const u = await WhopCloud.lookupUser(handle);
+        if (viewedUser && viewedUser.kind === 'member' && viewedUser.handle === handle) {
+          viewedUser.name = u.display_name || u.username || viewedUser.name;
+          viewedUser.initials = profileInitials(viewedUser.name);
+          viewedUser.avatar = u.avatar || viewedUser.avatar;
+          viewedUser.bio = u.bio || '';
+          if (state.personalTab === 'UserProfile') render();
+        }
+      } catch (_) {}
+    }
+
+    // Typing indicator. We send at most one "typing" ping every 2 seconds while the box has text.
+    let typingSentAt = 0;
+    function chatTypingInput() {
+      const inp = document.getElementById('chat-compose-input');
+      if (!inp || !inp.value.trim()) return;
+      const ch = (state.chats || []).find(c => c.id === state.activeChatId);
+      if (!ch || !ch.handle || ch.id === 'team_whop' || !WhopCloud.getToken()) return;
+      const now = Date.now();
+      if (now - typingSentAt < 2000) return;
+      typingSentAt = now;
+      WhopCloud.sendTyping(ch.handle).catch(() => {});
+    }
+    // Shows "typing..." under the name while the other person is typing to us.
+    async function pollTypingStatus() {
+      if (state.personalTab !== 'Chat' || !WhopCloud.getToken()) return;
+      const ch = (state.chats || []).find(c => c.id === state.activeChatId);
+      const el = document.getElementById('chat-status');
+      if (!ch || !ch.handle || !el || ch.id === 'team_whop') return;
+      let typing = false;
+      try { typing = !!(await WhopCloud.typingStatus(ch.handle)).typing; } catch (_) {}
+      const html = typing
+        ? 'typing<span class="typing-dots"><i></i><i></i><i></i></span>'
+        : (ch.online ? 'Online' : 'Offline');
+      if (el.dataset.shown !== html) {
+        el.dataset.shown = html;
+        el.innerHTML = html;
+        el.classList.toggle('text-[#34C759]', typing);
+      }
+    }
+
     // Buyer profile: same layout as the profile card (avatar, stats, name, @username, purchases)
     function renderBuyerProfile(u) {
       const payments = (state.payments || [])
@@ -6159,7 +6223,9 @@ function transferSubmit() {
           </div>`;
       }
       const on = u.kind === 'popular' && (state.following || []).includes(u.id);
-      const followBtn = u.kind === 'popular'
+      const followBtn = u.kind === 'member'
+        ? `<button onclick='startDirectMessage(${JSON.stringify(u.handle)}, ${JSON.stringify(u.handle)})' class="w-full rounded-xl py-3 text-[16px] font-medium transition bg-[#2563EB] text-white">Message</button>`
+        : u.kind === 'popular'
         ? `<button onclick="toggleFollow('${u.id}')" class="w-full rounded-xl py-3 text-[16px] font-medium transition ${on ? 'bg-[#262629] text-white' : 'bg-[#1E2E5A] text-[#6EA8FF]'}">${on ? 'Following' : 'Follow'}</button>`
         : `<button onclick="showToast('Following members is coming soon', 'info')" class="w-full rounded-xl py-3 text-[16px] font-medium transition bg-[#1E2E5A] text-[#6EA8FF]">Follow</button>`;
       return `
@@ -6169,7 +6235,7 @@ function transferSubmit() {
             <button onclick="showToast('Profile options are coming soon', 'info')" class="absolute right-4 top-3 p-1 text-white">${ico(ICON.dots, 'w-6 h-6')}</button>
           </div>
           <div class="px-4 -mt-12 relative z-10">
-            <span class="w-24 h-24 rounded-full flex items-center justify-center text-[28px] font-medium border-4 border-[#0E0E0E] overflow-hidden" style="background:${u.color};color:${u.text}">${escHtml(u.initials)}</span>
+            <span class="w-24 h-24 rounded-full flex items-center justify-center text-[28px] font-medium border-4 border-[#0E0E0E] overflow-hidden" style="background:${u.color};color:${u.text}">${u.avatar ? `<img src="${escHtml(u.avatar)}" alt="" class="w-full h-full object-cover" />` : escHtml(u.initials)}</span>
           </div>
           <div class="px-4 pt-4">
             <h1 class="text-[26px] font-bold text-white tracking-tight">${escHtml(u.name)}</h1>
@@ -7026,7 +7092,7 @@ function storefrontSVG() {
             <h1 class="text-[20px] font-semibold text-white">Create a business</h1>
           </div>
           <div id="biz-avatar-wrap" class="flex-1 flex items-center justify-center">
-            ${storefrontSVG()}
+            ${storefrontImg()}
           </div>
           <div class="px-4 pb-6">
             <div class="flex items-center gap-2 rounded-2xl border border-white/10 bg-[#161618] px-4 py-3">
@@ -7045,9 +7111,14 @@ function storefrontSVG() {
       return `<div class="w-[120px] h-[120px] rounded-[28px] flex items-center justify-center text-[44px] font-medium" style="background:${pal.color};color:${pal.textColor}">${escHtml(letters)}</div>`;
     }
 
+    // Same storefront artwork as the welcome screen
+    function storefrontImg() {
+      return `<img src="${GATE_ART.storefront}" alt="" draggable="false" class="w-[120px] h-auto" />`;
+    }
+
     function bizNameInput(v) {
       const wrap = document.getElementById('biz-avatar-wrap');
-      if (wrap) wrap.innerHTML = v.trim() ? bizInitialsAvatar(v) : storefrontSVG();
+      if (wrap) wrap.innerHTML = v.trim() ? bizInitialsAvatar(v) : storefrontImg();
       const b = document.getElementById('biz-create-btn');
       if (!b) return;
       const ok = v.trim().length > 0;
@@ -9761,6 +9832,7 @@ function storefrontSVG() {
         <div class="flex-1 pt-8 space-y-3">
           <h1 class="text-[28px] font-semibold">Verify your email</h1>
           <p class="text-[15px] text-[#8E8E93]">Enter the 6-digit code we sent to <span class="text-white">${escHtml(gateDraft.email)}</span>.</p>
+          <p class="text-[13px] text-[#8E8E93]">Don't see it? Check your spam folder.</p>
           <input id="gate-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456" class="${GATE_INPUT} text-center text-[22px] tracking-[0.3em]" onkeydown="if(event.key==='Enter')gateDoVerify()" />
           <p id="gate-err" class="min-h-[20px] text-sm text-red-400"></p>
           <button onclick="gateResend()" class="text-[15px] text-[#6EA8FF]">Resend code</button>
@@ -9958,6 +10030,7 @@ function storefrontSVG() {
       bootAuth();
       setInterval(() => { if (appUnlocked) pullIncomingPayments(); }, 20000);
       setInterval(() => { if (appUnlocked) pullIncomingMessages(); }, 15000);
+      setInterval(() => { if (appUnlocked) pollTypingStatus(); }, 2000);
     });
   </script>
 </body>
