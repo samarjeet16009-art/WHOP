@@ -2698,11 +2698,13 @@ var qrcode = function() {
         localStorage.setItem('whop_last_sync', String(synced.updated_at || Date.now()));
         status = 'synced';
         render();
+        if (typeof pullIncomingMessages === 'function') setTimeout(pullIncomingMessages, 50);
         return res.user;
       }
 
       async function logout() {
         try { await api('/api/auth/logout', { method: 'POST', body: '{}' }); } catch (_) {}
+        localStorage.removeItem('whop_dm_since');
         setAuth('', null);
         status = 'local';
         render();
@@ -2737,10 +2739,31 @@ var qrcode = function() {
           return [];
         }
       }
+      async function fetchMessages(since = 0) {
+        const res = await api('/api/messages?since=' + encodeURIComponent(String(since || 0)));
+        return res.messages || [];
+      }
+      async function sendMessage(toUsername, text) {
+        const res = await api('/api/messages', {
+          method: 'POST',
+          body: JSON.stringify({ to_username: toUsername, text })
+        });
+        return res.message;
+      }
+      async function markMessagesRead(peerUsername) {
+        if (!peerUsername) return;
+        try {
+          await api('/api/messages/read', {
+            method: 'POST',
+            body: JSON.stringify({ peer_username: peerUsername })
+          });
+        } catch (_) {}
+      }
 
       return {
         getUid, getToken, getUser, api, loadOnBoot, saveNow, queueSave,
         register, login, logout, searchUsers, lookupUser, sendTransfer, incomingTransfers, claimTransfers,
+        fetchMessages, sendMessage, markMessagesRead,
         getStatus: () => status
       };
     })();
@@ -3420,18 +3443,45 @@ var qrcode = function() {
       render();
     }
 
+    function chatAvatarHTML(ch, boxCls = 'w-14 h-14', textCls = 'text-[17px]') {
+      if (ch.id === 'team_whop') {
+        return `<div class="${boxCls} rounded-full bg-white flex items-center justify-center overflow-hidden shrink-0"><img src="${VERYTHWER_LOGO}" alt="Team Whop" class="w-9 h-9 object-contain" /></div>`;
+      }
+      if (ch.avatar) {
+        return `<img src="${escHtml(ch.avatar)}" alt="${escHtml(ch.name || 'User')}" class="${boxCls} rounded-full object-cover shrink-0 bg-[#2C2C30]" />`;
+      }
+      return `<div class="${boxCls} rounded-full bg-[#2C2C30] flex items-center justify-center ${textCls} font-semibold text-white shrink-0">${escHtml((ch.name || ch.handle || 'U').slice(0, 2).toUpperCase())}</div>`;
+    }
+
     function openChatThread(id) {
       const ch = (state.chats || []).find(c => c.id === id);
       if (!ch) return;
       ch.unread = 0;
       state.activeChatId = id;
       state.personalTab = 'Chat';
+      if (ch.id !== 'team_whop' && ch.handle && WhopCloud.getToken()) {
+        WhopCloud.markMessagesRead(ch.handle);
+      }
       saveState();
       render();
     }
 
-    function startDirectMessage(name, handle = '', verified = false) {
+    async function startDirectMessage(name, handle = '', verified = false, avatar = null) {
       const cleanHandle = (handle || name).toLowerCase().replace(/^@/, '').replace(/[^a-z0-9._-]/g, '') || 'user';
+      if (cleanHandle !== 'teamwhop' && WhopCloud.getToken()) {
+        try {
+          const u = await WhopCloud.lookupUser(cleanHandle);
+          if (u) {
+            name = u.display_name || u.username;
+            avatar = u.avatar || avatar;
+          }
+        } catch (e) {
+          const isDemo = typeof POPULAR_USERS !== 'undefined' && POPULAR_USERS.some(p => p.handle === cleanHandle);
+          if (!isDemo) {
+            return showToast(e.message || 'No user with that username', 'error');
+          }
+        }
+      }
       const id = 'dm_' + cleanHandle;
       let ch = state.chats.find(c => c.id === id || c.handle === cleanHandle);
       if (!ch) {
@@ -3439,17 +3489,21 @@ var qrcode = function() {
           id,
           name: name || cleanHandle,
           handle: cleanHandle,
+          avatar: avatar || null,
           verified: !!verified,
           online: true,
           unread: 0,
           messages: []
         };
         state.chats.unshift(ch);
+      } else {
+        if (name) ch.name = name;
+        if (avatar) ch.avatar = avatar;
       }
       openChatThread(ch.id);
     }
 
-    function sendChatMessage() {
+    async function sendChatMessage() {
       const inp = document.getElementById('chat-compose-input');
       if (!inp) return;
       const text = inp.value.trim();
@@ -3457,7 +3511,8 @@ var qrcode = function() {
       const ch = state.chats.find(c => c.id === state.activeChatId) || state.chats[0];
       if (!ch) return;
       const now = Date.now();
-      ch.messages.push({ id: 'm_' + now, from: 'me', ts: now, time: getNowTime(), text });
+      const msg = { id: 'm_' + now, from: 'me', ts: now, time: getNowTime(), text };
+      ch.messages.push(msg);
       inp.value = '';
       if (ch.id === 'team_whop') {
         const replyTs = now + 400;
@@ -3468,6 +3523,18 @@ var qrcode = function() {
           time: getNowTime(),
           text: 'Got your message! Head to More -> Payment links or Analytics anytime to manage your business.'
         });
+      } else if (WhopCloud.getToken() && ch.handle) {
+        WhopCloud.sendMessage(ch.handle, text).then(saved => {
+          if (saved && saved.id) {
+            msg.id = saved.id;
+            msg.ts = saved.created_at || msg.ts;
+            if (saved.peer_display_name) ch.name = saved.peer_display_name;
+            if (saved.peer_avatar) ch.avatar = saved.peer_avatar;
+            saveState();
+          }
+        }).catch(e => {
+          showToast((e && e.message) || 'Message failed to send', 'error');
+        });
       }
       saveState();
       render();
@@ -3477,6 +3544,63 @@ var qrcode = function() {
         const feed = document.getElementById('chat-scroll-feed');
         if (feed) feed.scrollTop = feed.scrollHeight;
       }, 20);
+    }
+
+    let dmPullRunning = false;
+    async function pullIncomingMessages() {
+      if (dmPullRunning || !WhopCloud.getToken()) return;
+      dmPullRunning = true;
+      try {
+        const since = Number(localStorage.getItem('whop_dm_since') || 0);
+        const list = await WhopCloud.fetchMessages(since);
+        if (!list.length) return;
+        let maxTs = since;
+        let changed = false;
+        if (!Array.isArray(state.chats)) state.chats = [];
+        for (const m of list) {
+          if (m.created_at > maxTs) maxTs = m.created_at;
+          const peer = String(m.peer_username || '').toLowerCase();
+          if (!peer) continue;
+          const id = 'dm_' + peer;
+          let ch = state.chats.find(c => c.id === id || (c.handle || '').toLowerCase() === peer);
+          if (!ch) {
+            ch = {
+              id,
+              name: m.peer_display_name || peer,
+              handle: peer,
+              avatar: m.peer_avatar || null,
+              verified: false,
+              online: true,
+              unread: 0,
+              messages: []
+            };
+            state.chats.unshift(ch);
+            changed = true;
+          } else {
+            if (m.peer_display_name && ch.name !== m.peer_display_name) { ch.name = m.peer_display_name; changed = true; }
+            if (m.peer_avatar && ch.avatar !== m.peer_avatar) { ch.avatar = m.peer_avatar; changed = true; }
+          }
+          if (!ch.messages.some(x => x.id === m.id)) {
+            const d = new Date(m.created_at || Date.now());
+            const time = d.toTimeString().slice(0, 5);
+            ch.messages.push({ id: m.id, from: m.from, ts: m.created_at, time, text: m.body });
+            if (m.from === 'them') {
+              const viewing = state.mode === 'personal' && state.personalTab === 'Chat' && state.activeChatId === ch.id;
+              if (!viewing) ch.unread = (ch.unread || 0) + 1;
+              else WhopCloud.markMessagesRead(peer);
+            }
+            changed = true;
+          }
+        }
+        if (maxTs > since) localStorage.setItem('whop_dm_since', String(maxTs));
+        if (changed) {
+          saveState();
+          safeRender();
+        }
+      } catch (_) {
+      } finally {
+        dmPullRunning = false;
+      }
     }
 
     function filterMessagesInput(v) {
@@ -3507,9 +3631,7 @@ var qrcode = function() {
           : chats.map(c => {
               const last = c.messages && c.messages.length ? c.messages[c.messages.length - 1] : null;
               const preview = last ? (last.text || last.html.replace(/<[^>]+>/g, ' ')).trim() : 'Start a conversation';
-              const avatar = c.id === 'team_whop'
-                ? `<div class="w-14 h-14 rounded-full bg-white flex items-center justify-center overflow-hidden"><img src="${VERYTHWER_LOGO}" alt="Team Whop" class="w-9 h-9 object-contain" /></div>`
-                : `<div class="w-14 h-14 rounded-full bg-[#2C2C30] flex items-center justify-center text-[17px] font-semibold text-white">${escHtml((c.name || 'U').slice(0, 2).toUpperCase())}</div>`;
+              const avatar = chatAvatarHTML(c, 'w-14 h-14', 'text-[17px]');
               return `
                 <div onclick="openChatThread('${escHtml(c.id)}')" class="flex items-center gap-3 py-4 cursor-pointer active:opacity-80 border-b border-white/5">
                   <span class="w-2 h-2 rounded-full bg-[#3B82F6] shrink-0 ${c.unread > 0 ? '' : 'invisible'}"></span>
@@ -3549,12 +3671,8 @@ var qrcode = function() {
 
     function renderChatTab() {
       const ch = (state.chats || []).find(c => c.id === state.activeChatId) || state.chats[0];
-      const avatar = ch.id === 'team_whop'
-        ? `<div class="w-12 h-12 rounded-full bg-white flex items-center justify-center overflow-hidden"><img src="${VERYTHWER_LOGO}" alt="Team Whop" class="w-8 h-8 object-contain" /></div>`
-        : `<div class="w-12 h-12 rounded-full bg-[#2C2C30] flex items-center justify-center text-[16px] font-semibold text-white">${escHtml((ch.name || 'U').slice(0, 2).toUpperCase())}</div>`;
-      const smallAvatar = ch.id === 'team_whop'
-        ? `<div class="w-10 h-10 rounded-full bg-white flex items-center justify-center shrink-0"><img src="${VERYTHWER_LOGO}" alt="Team Whop" class="w-6 h-6 object-contain" /></div>`
-        : `<div class="w-10 h-10 rounded-full bg-[#2C2C30] flex items-center justify-center shrink-0 text-[13px] font-semibold text-white">${escHtml((ch.name || 'U').slice(0, 2).toUpperCase())}</div>`;
+      const avatar = chatAvatarHTML(ch, 'w-12 h-12', 'text-[16px]');
+      const smallAvatar = chatAvatarHTML(ch, 'w-10 h-10', 'text-[13px]');
 
       const msgsHTML = (ch.messages || []).map(m => {
         if (m.from === 'me') {
@@ -4554,7 +4672,9 @@ function payRow(avatar, title, sub, onclick, chevron = false) {
       ${chevron ? ico(FI.chevR, 'w-5 h-5 text-white/40') : ''}
     </button>`;
 }
-const payPersonAv = initials => `<span class="w-12 h-12 rounded-full bg-[#4B5159] text-white flex items-center justify-center text-[15px] font-medium shrink-0">${escHtml(initials)}</span>`;
+const payPersonAv = (initials, avatar) => avatar
+  ? `<img src="${escHtml(avatar)}" alt="${escHtml(initials)}" class="w-12 h-12 rounded-full object-cover shrink-0 bg-[#4B5159]" />`
+  : `<span class="w-12 h-12 rounded-full bg-[#4B5159] text-white flex items-center justify-center text-[15px] font-medium shrink-0">${escHtml(initials)}</span>`;
 
 function payFromStep() {
   const firms = state.businesses.map((b, i) => {
@@ -4574,18 +4694,19 @@ function payListHTML() {
   const src = flow.src;
   const demo = q ? SAMPLE_BUYERS.filter(x => x.name.includes(q) || x.display.toLowerCase().includes(q) || x.email.toLowerCase().includes(q)) : [];
   const demoNames = new Set(SAMPLE_BUYERS.map(x => x.name));
-  const me = (state.profile && state.profile.handle || '').toLowerCase();
+  const cloudUser = WhopCloud.getUser();
+  const me = ((cloudUser && cloudUser.username) || (state.profile && state.profile.handle) || '').toLowerCase();
   const found = (flow.found || []).filter(u => /^[a-z0-9_.]+$/.test(u.username) && u.username !== me && !demoNames.has(u.username));
   const foundNames = new Set(found.map(u => u.username));
-  const typedOk = !!q && USERNAME_RE.test(q) && !demoNames.has(q) && !foundNames.has(q);
+  const typedOk = !!q && USERNAME_RE.test(q) && q !== me && !demoNames.has(q) && !foundNames.has(q);
   const firms = state.businesses
     .map((b, i) => ({ b, p: i === state.activeBiz ? 'business' : 'biz' + i }))
     .filter(({ b, p }) => p !== src && (!q || b.name.toLowerCase().includes(q)));
   let html = '';
-  if (demo.length || found.length || typedOk) {
-    html += `<p class="px-5 pt-4 pb-2 text-[14px] text-[#8E8E93]">People</p>`;
+  if (demo.length || found.length || typedOk || flow.searching) {
+    html += `<p class="px-5 pt-4 pb-2 text-[14px] text-[#8E8E93]">People${flow.searching ? ' · Searching…' : ''}</p>`;
     if (typedOk) html += payRow(payPersonAv(q.slice(0, 2).toUpperCase()), '@' + q, 'Send to this username', 'payPickTyped()');
-    html += found.map(u => payRow(payPersonAv((u.display_name || u.username).slice(0, 2).toUpperCase()), u.display_name || u.username, '@' + u.username, `flowPickOutsider('${u.username}')`)).join('');
+    html += found.map(u => payRow(payPersonAv((u.display_name || u.username).slice(0, 2).toUpperCase(), u.avatar), u.display_name || u.username, '@' + u.username, `flowPickOutsider('${u.username}')`)).join('');
     html += demo.map(x => payRow(payPersonAv(x.initials), x.display, '@' + x.name, `flowPickOutsider('${x.name}')`)).join('');
   }
   if (firms.length) {
@@ -4605,17 +4726,19 @@ function payFilterChanged(v) {
   if (!flow) return;
   flow.q = v;
   flow.found = [];
-  payRenderList();
   clearTimeout(paySearchTimer);
   const q = payCleanQuery();
+  flow.searching = q.length >= 2;
+  payRenderList();
   if (q.length < 2) return;
   paySearchTimer = setTimeout(async () => {
     const users = await WhopCloud.searchUsers(q);
     // ignore the answer if the person has typed something else since
     if (!flow || payCleanQuery() !== q) return;
+    flow.searching = false;
     flow.found = users;
     payRenderList();
-  }, 300);
+  }, 250);
 }
 function payPickTyped() { flowPickOutsider(flow.q); }
 
@@ -4934,11 +5057,13 @@ function transferSubmit() {
       ].filter(c => !q || (c.name + ' ' + c.handle).toLowerCase().includes(q));
 
       const cloudRows = newMsgCloudHits.map(u => `
-        <button data-name="${escHtml(u.display_name || u.username)}" data-handle="${escHtml(u.username)}" onclick="startDirectMessage(this.dataset.name, this.dataset.handle)" class="w-full flex items-center gap-4 py-3 text-left border-b border-white/5">
-          <span class="w-12 h-12 rounded-full bg-[#2563EB]/20 text-[#6EA8FF] flex items-center justify-center font-semibold shrink-0">${escHtml((u.username || 'U').slice(0, 2).toUpperCase())}</span>
+        <button data-name="${escHtml(u.display_name || u.username)}" data-handle="${escHtml(u.username)}" data-avatar="${escHtml(u.avatar || '')}" onclick="startDirectMessage(this.dataset.name, this.dataset.handle, false, this.dataset.avatar || null)" class="w-full flex items-center gap-4 py-3 text-left border-b border-white/5">
+          ${u.avatar
+            ? `<img src="${escHtml(u.avatar)}" alt="${escHtml(u.display_name || u.username)}" class="w-12 h-12 rounded-full object-cover shrink-0 bg-[#2C2C30]" />`
+            : `<span class="w-12 h-12 rounded-full bg-[#2563EB]/20 text-[#6EA8FF] flex items-center justify-center font-semibold shrink-0">${escHtml((u.username || 'U').slice(0, 2).toUpperCase())}</span>`}
           <span class="flex flex-col flex-1 min-w-0">
             <span class="text-[16px] text-white truncate">${escHtml(u.display_name || u.username)}</span>
-            <span class="text-[14px] text-[#8E8E93] truncate">@${escHtml(u.username)} · Cloud user</span>
+            <span class="text-[14px] text-[#8E8E93] truncate">@${escHtml(u.username)}</span>
           </span>
         </button>`).join('');
 
@@ -9499,8 +9624,9 @@ function storefrontSVG() {
     setTimeout(hideSplash, 4000); // safety net: splash never stays on screen
     window.addEventListener('DOMContentLoaded', () => {
       safeRender();
-      WhopCloud.loadOnBoot().then(pullIncomingPayments);
+      WhopCloud.loadOnBoot().then(() => { pullIncomingPayments(); pullIncomingMessages(); });
       setInterval(pullIncomingPayments, 20000);
+      setInterval(pullIncomingMessages, 15000);
     });
   </script>
 </body>
