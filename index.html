@@ -2625,8 +2625,15 @@ var qrcode = function() {
           const payload = serializePersist();
           const res = await api('/api/sync', {
             method: 'POST',
-            body: JSON.stringify({ uid: getUid(), state: payload })
+            body: JSON.stringify({ state: payload })
           });
+          if (Array.isArray(res.businesses) && Array.isArray(state.businesses)) {
+            res.businesses.forEach((sb, idx) => {
+              if (sb && sb.id && state.businesses[idx] && !state.businesses[idx].id) {
+                state.businesses[idx].id = sb.id;
+              }
+            });
+          }
           localStorage.setItem('whop_last_sync', String(res.updated_at || Date.now()));
           status = 'synced';
         } catch (e) {
@@ -2733,20 +2740,40 @@ var qrcode = function() {
         const res = await api('/api/users/lookup?username=' + encodeURIComponent(username));
         return res.user;
       }
-      async function sendTransfer(toUsername, amount, asset, clientRef) {
-        const res = await api('/api/transfers', {
+      async function sendTransfer(toUsername, amount, asset, clientRef, fromOwner = 'personal') {
+        return api('/api/transfers', {
           method: 'POST',
-          body: JSON.stringify({ to_username: toUsername, amount, asset, client_ref: clientRef })
+          body: JSON.stringify({ to_username: toUsername, amount, asset, client_ref: clientRef, from_owner: fromOwner || 'personal' })
         });
-        return res.transfer;
+      }
+      async function moveWallet(fromOwner, toOwner, fromAsset, toAsset, amount, clientRef) {
+        return api('/api/wallet/move', {
+          method: 'POST',
+          body: JSON.stringify({
+            from_owner: fromOwner || 'personal',
+            to_owner: toOwner || 'personal',
+            from_asset: fromAsset || 'usd',
+            to_asset: toAsset || fromAsset || 'usd',
+            amount,
+            client_ref: clientRef
+          })
+        });
+      }
+      async function adminCredit(username, ownerKey, asset, amount, reason, adminKey) {
+        return api('/api/admin/credit', {
+          method: 'POST',
+          headers: { 'X-Admin-Key': adminKey },
+          body: JSON.stringify({ username, owner_key: ownerKey || 'personal', asset: asset || 'usd', amount, reason: reason || 'Admin credit' })
+        });
       }
       async function incomingTransfers() {
         const res = await api('/api/transfers/incoming');
         return res.transfers || [];
       }
       async function claimTransfers(ids) {
-        if (!ids.length) return;
-        await api('/api/transfers/claim', { method: 'POST', body: JSON.stringify({ ids }) });
+        if (!ids.length) return [];
+        const res = await api('/api/transfers/claim', { method: 'POST', body: JSON.stringify({ ids }) });
+        return (res && res.credited) || [];
       }
 
       async function searchUsers(q) {
@@ -2800,7 +2827,7 @@ var qrcode = function() {
 
       return {
         getUid, getToken, getUser, api, loadOnBoot, saveNow, queueSave,
-        signupStart, signupVerify, signupComplete, signupResend, login, logout, forceSignOut, searchUsers, lookupUser, sendTransfer, incomingTransfers, claimTransfers,
+        signupStart, signupVerify, signupComplete, signupResend, login, logout, forceSignOut, searchUsers, lookupUser, sendTransfer, moveWallet, adminCredit, incomingTransfers, claimTransfers,
         fetchMessages, sendMessage, markMessagesRead, sendTyping, typingStatus, getProfile, followUser, unfollowUser,
         getStatus: () => status
       };
@@ -4928,6 +4955,13 @@ function depositSubmit() {
   showToast(`Deposited ${formatMoney(v)} to ${label}`);
 }
 
+function serverOwnerKey(prefix) {
+  const k = ownerKey(acctId(prefix, 'usd'));
+  if (k === 'personal') return 'personal';
+  const b = state.businesses && state.businesses[Number(k)];
+  return (b && b.id) || ('biz_' + k);
+}
+
 async function paySubmit() {
   const v = r2(flowAmount());
   const to = flow && flow.to;
@@ -4938,6 +4972,18 @@ async function paySubmit() {
   let msg;
   if (to.type === 'acct') {
     const toId = acctId(to.prefix, asset);
+    if (v > getBal(fromId) + 0.001) return showToast('Not enough in ' + acctName(fromId) + '. Balance: ' + formatMoney(getBal(fromId)), 'error');
+    if (WhopCloud.getToken()) {
+      if (flow.busy) return;
+      flow.busy = true;
+      if (!flow.ref) flow.ref = 'mv_' + Date.now() + '_' + Math.floor(Math.random() * 1e9);
+      try {
+        await WhopCloud.moveWallet(serverOwnerKey(flow.src), serverOwnerKey(to.prefix), asset, asset, v, flow.ref);
+      } catch (e) {
+        if (flow) flow.busy = false;
+        return showToast(e.message || 'Move failed', 'error');
+      }
+    }
     const res = moveMoney(fromId, toId, v, 'pay');
     if (res.error) return showToast(res.error, 'error');
     msg = `Paid ${formatMoney(v)} ${ASSET_NAME[asset]} to ${ownerName(toId)}`;
@@ -4948,7 +4994,7 @@ async function paySubmit() {
     flow.busy = true;
     if (!flow.ref) flow.ref = 'pay_' + Date.now() + '_' + Math.floor(Math.random() * 1e9);
     try {
-      await WhopCloud.sendTransfer(to.name, v, asset, flow.ref);
+      await WhopCloud.sendTransfer(to.name, v, asset, flow.ref, serverOwnerKey(flow.src));
     } catch (e) {
       if (flow) flow.busy = false;
       return showToast(e.message || 'Payment failed', 'error');
@@ -4970,10 +5016,22 @@ async function paySubmit() {
   showToast(msg);
 }
 
-function transferSubmit() {
+async function transferSubmit() {
   const v = r2(flowAmount());
   if (!(v > 0)) return showToast('Enter an amount', 'error');
   const from = flow.from, to = flow.to;
+  if (v > getBal(from) + 0.001) return showToast('Not enough in ' + acctName(from) + '. Balance: ' + formatMoney(getBal(from)), 'error');
+  if (WhopCloud.getToken()) {
+    if (flow.busy) return;
+    flow.busy = true;
+    if (!flow.ref) flow.ref = 'tr_' + Date.now() + '_' + Math.floor(Math.random() * 1e9);
+    try {
+      await WhopCloud.moveWallet(serverOwnerKey(acctPrefix(from)), serverOwnerKey(acctPrefix(to)), acctAsset(from), acctAsset(to), v, flow.ref);
+    } catch (e) {
+      if (flow) flow.busy = false;
+      return showToast(e.message || 'Transfer failed', 'error');
+    }
+  }
   const res = moveMoney(from, to, v, 'transfer');
   if (res.error) return showToast(res.error, 'error');
   const msg = `Moved ${formatMoney(v)} to ${acctName(to)}`;
@@ -4992,9 +5050,11 @@ function transferSubmit() {
       try {
         const list = await WhopCloud.incomingTransfers();
         if (!list.length) return;
+        const credited = await WhopCloud.claimTransfers(list.map(t => t.id));
+        const creditedIds = new Set((credited || []).map(c => c.id));
         if (!Array.isArray(state.seenTransfers)) state.seenTransfers = [];
         list.forEach(t => {
-          if (state.seenTransfers.includes(t.id)) return;
+          if (!creditedIds.has(t.id) || state.seenTransfers.includes(t.id)) return;
           state.seenTransfers.push(t.id);
           const asset = ASSET_NAME[t.asset] ? t.asset : 'usd';
           const amount = r2(t.amount);
@@ -5013,7 +5073,6 @@ function transferSubmit() {
         });
         if (state.seenTransfers.length > 300) state.seenTransfers = state.seenTransfers.slice(-300);
         saveState();
-        await WhopCloud.claimTransfers(list.map(t => t.id));
       } catch (_) {
         // offline or signed out: the next pass tries again
       } finally {
@@ -9322,6 +9381,36 @@ function storefrontSVG() {
 
     // ---------- Balances ----------
     function admTabBalances() {
+      const savedKey = localStorage.getItem('whop_admin_key') || '';
+      const curUser = (WhopCloud.getUser() && WhopCloud.getUser().username) || '';
+      const bizOpts = (state.businesses || []).map((b, i) => {
+        const key = (b && b.id) || ('biz_' + i);
+        return `<option value="${admEsc(key)}">${admEsc((b && b.name) || ('Business ' + (i + 1)))}</option>`;
+      }).join('');
+      const serverBox = `
+        <div class="bg-[#18181A] border border-[#2F4F8F]/60 rounded-2xl p-4 mb-4">
+          <p class="text-[15px] font-semibold text-white">Server Credit (Transferable)</p>
+          <p class="text-[12px] text-[#8E8E93] mt-0.5 mb-3">Credits real server balance so the user can pay others.</p>
+          <div class="space-y-2">
+            <input id="adm-srv-key" type="password" value="${admEsc(savedKey)}" placeholder="Admin key" class="${ADM_FIELD} w-full" />
+            <div class="flex gap-2">
+              <input id="adm-srv-user" type="text" value="${admEsc(curUser)}" placeholder="@username" class="${ADM_FIELD} flex-1" />
+              <select id="adm-srv-owner" class="${ADM_FIELD} w-32">
+                <option value="personal">Personal</option>
+                ${bizOpts}
+              </select>
+            </div>
+            <div class="flex gap-2">
+              <select id="adm-srv-asset" class="${ADM_FIELD} w-24">
+                <option value="usd">USD</option>
+                <option value="btc">BTC</option>
+                <option value="gold">Gold</option>
+              </select>
+              <input id="adm-srv-amt" type="text" inputmode="decimal" placeholder="Amount" class="${ADM_FIELD} flex-1" />
+              ${admBtn('Credit', 'admServerCreditSubmit()', 'primary')}
+            </div>
+          </div>
+        </div>`;
       const rows = ADM_ACCOUNTS.map(a => `
         <div class="bg-[#18181A] border border-[#262629] rounded-2xl p-4 mb-3">
           <div class="flex items-center justify-between">
@@ -9338,8 +9427,41 @@ function storefrontSVG() {
             ${admBtn('Set', `admDo(admSetBalanceFromInput('${a.id}'))`)}
           </div>
         </div>`).join('');
-      return `${admWhenField()}${admSection('Accounts')}${rows}
+      return `${admWhenField()}${admSection('Server Wallet')}${serverBox}${admSection('Accounts (Local)')}${rows}
         <p class="text-[12px] text-[#6E6E73] mt-2">Changes use the date and time above. A past date back-dates the change.</p>`;
+    }
+    async function admServerCreditSubmit() {
+      const key = ((document.getElementById('adm-srv-key') || {}).value || '').trim();
+      const username = ((document.getElementById('adm-srv-user') || {}).value || '').trim().replace(/^@/, '').toLowerCase();
+      const ownerKey = (document.getElementById('adm-srv-owner') || {}).value || 'personal';
+      const asset = (document.getElementById('adm-srv-asset') || {}).value || 'usd';
+      const amtRaw = ((document.getElementById('adm-srv-amt') || {}).value || '').trim();
+      if (!key) return showToast('Enter Admin key', 'error');
+      if (!username) return showToast('Enter username', 'error');
+      if (!(Number(amtRaw) > 0)) return showToast('Enter valid amount', 'error');
+      if (!WhopCloud.getToken()) return showToast('Sign in first', 'error');
+      localStorage.setItem('whop_admin_key', key);
+      try {
+        const res = await WhopCloud.adminCredit(username, ownerKey, asset, amtRaw, 'Admin panel credit', key);
+        const me = WhopCloud.getUser();
+        if (me && me.username && me.username.toLowerCase() === username && typeof res.balance_cents === 'number') {
+          const dollars = Number((res.balance_cents / 100).toFixed(2));
+          if (ownerKey === 'personal') {
+            if (asset === 'usd') state.personalBalance = dollars;
+            else if (asset === 'btc') state.personalBtc = dollars;
+            else if (asset === 'gold') state.personalGold = dollars;
+          } else {
+            const bi = (state.businesses || []).findIndex((b, idx) => ((b && b.id) || ('biz_' + idx)) === ownerKey);
+            if (bi >= 0 && state.businesses[bi]) state.businesses[bi][asset] = dollars;
+          }
+          saveState();
+        }
+        render();
+        admRender();
+        showToast(`Credited ${formatMoney(Number(amtRaw))} ${ASSET_NAME[asset] || asset.toUpperCase()} to @${username}`);
+      } catch (e) {
+        showToast((e && e.message) || 'Admin credit failed', 'error');
+      }
     }
     function admBalanceStep(id, sign) {
       const raw = (document.getElementById('bal-' + id) || {}).value;
