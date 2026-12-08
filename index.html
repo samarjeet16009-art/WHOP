@@ -2561,10 +2561,10 @@ var qrcode = function() {
       function baseUrl() {
         const custom = localStorage.getItem('whop_backend');
         if (custom) return custom.replace(/\/+$/, '');
-        if (location.protocol === 'file:' || location.origin === 'https://localhost' || location.origin === 'capacitor://localhost') {
-          return REMOTE_DEFAULT;
+        if (location.hostname.endsWith('.workers.dev') || location.hostname === '127.0.0.1' || (location.hostname === 'localhost' && location.port === '8787')) {
+          return '';
         }
-        return '';
+        return REMOTE_DEFAULT;
       }
       function getUid() {
         let uid = localStorage.getItem('whop_uid');
@@ -9403,9 +9403,6 @@ function storefrontSVG() {
         }
       }
     }
-    // ---------- Live sales: one sale every 10 seconds while the app is open, with a cash-register sound ----------
-    const LIVE_SALE_EVERY_MS = 10000;
-    let liveSalesTimer = null;
     let liveAudio = null;
 
     // Browsers only allow sound after a tap on the page, so the audio is set up on the first tap
@@ -9495,39 +9492,10 @@ function storefrontSVG() {
       });
     }
 
-    function liveSaleTick() {
-      const products = (state.products || []).filter(p => Number(p.price) > 0);
-      if (!products.length) return;
-      const prod = products[Math.floor(Math.random() * products.length)];
-      recordSale({ productId: prod.id, silent: true });
-      playKaching();
-
-      // Re-draw the screen, but not while the user is dragging the chart or typing
-      const typing = document.activeElement && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
-      if (flowDrag || typing) return;
-      const container = document.getElementById('screen-container');
-      const top = container ? container.scrollTop : 0;
-      render();
-      if (container) container.scrollTop = top;
-      // The redraw must not replay the entrance fade, which starts from transparent and flashes the screen dark.
-      // Done in the same task, before the browser paints, so the fade never runs.
-      document.querySelectorAll('#screen-container .animate-fade-in').forEach(el => { el.style.animation = 'none'; });
-    }
-
-    function startLiveSales() {
-      if (liveSalesTimer) return;
-      liveSalesTimer = setInterval(liveSaleTick, LIVE_SALE_EVERY_MS);
-    }
-    function stopLiveSales() {
-      clearInterval(liveSalesTimer);
-      liveSalesTimer = null;
-    }
-
     admBoot();
     syncBalanceLog();
-    startLiveSales();
     setTimeout(() => { homeLoaded = true; safeRender(); }, 1400);
-    setTimeout(hideSplash, 700); // splash lasts about 0.7 seconds
+    setTimeout(hideSplash, 500); // splash lasts 0.5 seconds
     setTimeout(hideSplash, 4000); // safety net: splash never stays on screen
     window.addEventListener('DOMContentLoaded', () => {
       safeRender();
