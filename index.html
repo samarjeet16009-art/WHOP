@@ -2907,12 +2907,13 @@ var qrcode = function() {
       }
 
 
-      // Payer OTP for hosted checkout: server emails a 6-digit code and verifies it.
-      async function payCodeSend(email, link) {
-        return api('/api/payments/otp/send', { method: 'POST', body: JSON.stringify({ email, link }) });
+      // Hosted checkout on the Cloudflare Worker. The Worker keeps each link's amount and seller,
+      // so the browser never decides how much is charged.
+      async function payLinkCreate(rec) {
+        return api('/api/payments/links', { method: 'POST', body: JSON.stringify(rec) });
       }
-      async function payCodeVerify(email, code, link) {
-        return api('/api/payments/otp/verify', { method: 'POST', body: JSON.stringify({ email, code, link }) });
+      async function payLink(payment) {
+        return api('/api/payments/pay', { method: 'POST', body: JSON.stringify(payment) });
       }
 
       async function lookupUser(username) {
@@ -3013,7 +3014,7 @@ var qrcode = function() {
       return {
         getUid, getToken, getUser, api, loadOnBoot, saveNow, queueSave, accountList, activeUsername, switchAccount, assetUrl,
         pullLatest: () => withSyncLock(pullInner), setRemoteHook: fn => { remoteHook = fn; },
-        signupStart, signupVerify, signupComplete, signupResend, payCodeSend, payCodeVerify, login, logout, forceSignOut, searchUsers, lookupUser, sendTransfer, moveWallet, adminCredit, incomingTransfers, claimTransfers,
+        signupStart, signupVerify, signupComplete, signupResend, payLink, payLinkCreate, login, logout, forceSignOut, searchUsers, lookupUser, sendTransfer, moveWallet, adminCredit, incomingTransfers, claimTransfers,
         fetchMessages, sendMessage, markMessagesRead, sendTyping, typingStatus, getProfile, getFollowers, getFollowing, followUser, unfollowUser, uploadAvatar, deleteAvatar,
         getStatus: () => status
       };
@@ -4492,6 +4493,7 @@ var qrcode = function() {
       const slug = state.business.name.toLowerCase().replace(/[^a-z0-9]/g, '');
       const linkId = 'lnk_' + Date.now();
       const link = payLinkFor({ b: state.business.name, a: flowAmount(), f: flow.freq || 'One-time', i: linkId });
+      registerPayLink({ id: linkId, amount: r2(flowAmount()), freq: flow.freq || 'One-time', name: state.business.name, owner: state.business.id });
       flow.link = link;
       if (!Array.isArray(state.paymentLinks)) state.paymentLinks = [];
       state.paymentLinks.unshift({
@@ -7601,6 +7603,7 @@ async function transferSubmit() {
       if (!p) return;
       const slug = bizHandle();
       const link = payLinkFor({ b: state.business.name, a: p.price, f: p.type || 'One-time', i: p.id });
+      registerPayLink({ id: p.id, amount: p.price, freq: p.type || 'One-time', name: state.business.name, owner: state.business.id });
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(link).then(() => showToast('Product link copied')).catch(() => showToast('Link copied', 'info'));
       } else {
@@ -10948,6 +10951,10 @@ function storefrontSVG() {
       while (b.length % 4) b += '=';
       return decodeURIComponent(escape(atob(b)));
     }
+    function registerPayLink(rec) {
+      if (!WhopCloud.getToken()) return showToast('Log in so payers can pay this link', 'error');
+      WhopCloud.payLinkCreate(rec).catch(e => showToast(e.message || 'Could not save the link on the server', 'error'));
+    }
     function payLinkFor(data) {
       return location.href.split('#')[0] + '#pay=' + b64urlEncode(JSON.stringify(data));
     }
@@ -10958,7 +10965,7 @@ function storefrontSVG() {
       let data = null;
       try { data = JSON.parse(b64urlDecode(location.hash.slice(5))); } catch (e) {}
       const valid = data && Number(data.a) > 0;
-      payPageState = { data: data || {}, step: valid ? 'email' : 'invalid', email: '', busy: false, err: '' };
+      payPageState = { data: data || {}, step: valid ? 'pay' : 'invalid', email: '', busy: false, err: '' };
       let el = document.getElementById('pay-page');
       if (!el) {
         el = document.createElement('div');
@@ -10984,61 +10991,85 @@ function storefrontSVG() {
           <p class="text-[13px] text-[#8E8E93] mt-1">${escHtml(s.data.f || 'One-time')}</p>
         </div>`;
       const err = s.err ? `<p class="text-[14px] text-[#FF6B6B] text-center mt-3">${escHtml(s.err)}</p>` : '';
-      const btn = (label, action) => `<button onclick="${action}" ${s.busy ? 'disabled' : ''} class="w-full bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-white font-semibold text-[16px] py-3.5 rounded-2xl transition">${s.busy ? 'Please wait...' : label}</button>`;
       let body;
-      if (s.step === 'email') {
+      if (s.step === 'pay') {
         body = `
-          <p class="text-[15px] text-[#C7C7CC] mt-6 mb-2">Email for your receipt</p>
+          <p class="text-[15px] text-[#C7C7CC] mt-6 mb-2">Email for receipt (optional)</p>
           <input id="pay-email" type="email" autocomplete="email" value="${escHtml(s.email)}" placeholder="you@example.com" class="w-full bg-[#1C1C1E] border border-white/10 rounded-xl px-4 py-3 text-[16px] text-white outline-none" />
-          <div class="mt-4">${btn('Send code', 'payPageSendCode()')}</div>`;
-      } else if (s.step === 'code') {
-        body = `
-          <p class="text-[15px] text-[#C7C7CC] mt-6 mb-2">Enter the 6-digit code sent to ${escHtml(s.email)}</p>
-          <input id="pay-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456" class="w-full bg-[#1C1C1E] border border-white/10 rounded-xl px-4 py-3 text-[22px] tracking-[0.3em] text-center text-white outline-none" />
-          <div class="mt-4">${btn('Verify and pay', 'payPageVerify()')}</div>
-          <button onclick="payPageSendCode()" class="w-full mt-3 text-[15px] text-[#6EA8FF]">Resend code</button>`;
+          <div class="mt-4">
+            <button onclick="payPagePay()" ${s.busy ? 'disabled' : ''} class="w-full bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-white font-semibold text-[16px] py-3.5 rounded-2xl transition">${s.busy ? 'Please wait...' : 'Pay ' + formatMoney(Number(s.data.a))}</button>
+          </div>`;
       } else {
         body = `
           <div class="text-center mt-10">
             <p class="text-[24px] font-semibold">Payment complete</p>
-            <p class="text-[15px] text-[#8E8E93] mt-2">A receipt was sent to ${escHtml(s.email)}.</p>
+            <p class="text-[15px] text-[#8E8E93] mt-2">${s.email ? `Receipt address: ${escHtml(s.email)}` : 'Thanks for your payment.'}</p>
+            ${s.local ? '<p class="text-[12px] text-[#6E6E73] mt-3">Saved on this device. The seller\'s app credits it when it is open in this browser.</p>' : ''}
           </div>`;
       }
       el.innerHTML = `<div class="max-w-md mx-auto px-5 pb-10">${head}${body}${err}</div>`;
     }
 
-    async function payPageSendCode() {
+    async function payPagePay() {
       const s = payPageState;
-      if (!s) return;
+      if (!s || s.busy) return;
       const input = document.getElementById('pay-email');
-      const email = ((input && input.value) || s.email || '').trim();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { s.err = 'Enter a valid email'; return renderPayPage(); }
-      s.email = email; s.busy = true; s.err = ''; renderPayPage();
-      try {
-        await WhopCloud.payCodeSend(email, s.data);
-        s.step = 'code';
-      } catch (e) {
-        s.err = e.message || 'Could not send code';
+      const email = ((input && input.value) || '').trim();
+      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        s.err = 'Enter a valid email or leave it empty';
+        return renderPayPage();
       }
+      s.email = email; s.busy = true; s.err = ''; renderPayPage();
+      const payment = {
+        id: 'pay_' + Date.now() + '_' + Math.floor(Math.random() * 1e6),
+        link: String(s.data.i || ''), amount: Number(s.data.a), email, ts: Date.now()
+      };
+      try {
+        await WhopCloud.payLink(payment);
+        s.local = false;
+      } catch (e) {
+        if (e.status) { s.err = e.message || 'Payment failed'; s.busy = false; return renderPayPage(); }
+        queuePayInbox(payment);
+        s.local = true;
+      }
+      s.step = 'paid';
       s.busy = false;
       renderPayPage();
     }
 
-    async function payPageVerify() {
-      const s = payPageState;
-      if (!s) return;
-      const code = ((document.getElementById('pay-code') || {}).value || '').trim();
-      if (!/^\d{6}$/.test(code)) { s.err = 'Enter the 6-digit code'; return renderPayPage(); }
-      s.busy = true; s.err = ''; renderPayPage();
+    // Same-device handoff: a payment that could not reach the server waits here
+    // until the seller's app (open in this browser) credits it.
+    const PAY_INBOX_KEY = 'whop_pay_inbox_v1';
+    function queuePayInbox(p) {
       try {
-        await WhopCloud.payCodeVerify(s.email, code, s.data);
-        s.step = 'paid';
-      } catch (e) {
-        s.err = e.message || 'Wrong or expired code';
-      }
-      s.busy = false;
-      renderPayPage();
+        const list = JSON.parse(localStorage.getItem(PAY_INBOX_KEY) || '[]');
+        list.push(p);
+        localStorage.setItem(PAY_INBOX_KEY, JSON.stringify(list));
+      } catch (e) {}
     }
+    function creditPayInbox() {
+      if (!state.businesses || !state.businesses.length) return;
+      let list;
+      try { list = JSON.parse(localStorage.getItem(PAY_INBOX_KEY) || '[]'); } catch (e) { return; }
+      if (!Array.isArray(list) || !list.length) return;
+      const known = new Set([...(state.paymentLinks || []).map(l => l.id), ...(state.products || []).map(p => p.id)]);
+      const keep = [];
+      let credited = 0;
+      list.forEach(p => {
+        if (!known.has(p.link) || !(p.amount > 0)) { keep.push(p); return; }
+        const res = admCreate({
+          type: 'payment_in', amount: p.amount,
+          customer: p.email ? p.email.split('@')[0] : null,
+          method: 'Card', status: 'Succeeded', note: 'Payment link'
+        }, Date.now(), true);
+        if (res.error) { keep.push(p); return; }
+        credited++;
+        pushNotification({ title: 'Payment received', body: formatMoney(p.amount), type: 'sale' });
+      });
+      localStorage.setItem(PAY_INBOX_KEY, JSON.stringify(keep));
+      if (credited) { saveState(); render(); admRender(); }
+    }
+    setInterval(creditPayInbox, 2000);
 
     window.addEventListener('DOMContentLoaded', () => {
       if (location.hash.startsWith('#pay=')) openPayPage();
