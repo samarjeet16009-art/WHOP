@@ -2907,6 +2907,14 @@ var qrcode = function() {
       }
 
 
+      // Payer OTP for hosted checkout: server emails a 6-digit code and verifies it.
+      async function payCodeSend(email, link) {
+        return api('/api/payments/otp/send', { method: 'POST', body: JSON.stringify({ email, link }) });
+      }
+      async function payCodeVerify(email, code, link) {
+        return api('/api/payments/otp/verify', { method: 'POST', body: JSON.stringify({ email, code, link }) });
+      }
+
       async function lookupUser(username) {
         const res = await api('/api/users/lookup?username=' + encodeURIComponent(username));
         return res.user;
@@ -3005,7 +3013,7 @@ var qrcode = function() {
       return {
         getUid, getToken, getUser, api, loadOnBoot, saveNow, queueSave, accountList, activeUsername, switchAccount, assetUrl,
         pullLatest: () => withSyncLock(pullInner), setRemoteHook: fn => { remoteHook = fn; },
-        signupStart, signupVerify, signupComplete, signupResend, login, logout, forceSignOut, searchUsers, lookupUser, sendTransfer, moveWallet, adminCredit, incomingTransfers, claimTransfers,
+        signupStart, signupVerify, signupComplete, signupResend, payCodeSend, payCodeVerify, login, logout, forceSignOut, searchUsers, lookupUser, sendTransfer, moveWallet, adminCredit, incomingTransfers, claimTransfers,
         fetchMessages, sendMessage, markMessagesRead, sendTyping, typingStatus, getProfile, getFollowers, getFollowing, followUser, unfollowUser, uploadAvatar, deleteAvatar,
         getStatus: () => status
       };
@@ -3791,6 +3799,7 @@ var qrcode = function() {
           if (u) {
             name = u.display_name || u.username;
             avatar = u.avatar || avatar;
+            verified = !!u.verified;
           }
         } catch (e) {
           const isDemo = typeof POPULAR_USERS !== 'undefined' && POPULAR_USERS.some(p => p.handle === cleanHandle);
@@ -3801,6 +3810,7 @@ var qrcode = function() {
       }
       const id = 'dm_' + cleanHandle;
       let ch = state.chats.find(c => c.id === id || c.handle === cleanHandle);
+      if (ch && cleanHandle !== 'teamwhop') ch.verified = !!verified;
       if (!ch) {
         ch = {
           id,
@@ -3891,6 +3901,13 @@ var qrcode = function() {
               unread: 0,
               messages: []
             };
+            try {
+              const pu = await WhopCloud.lookupUser(peer);
+              if (pu) {
+                ch.verified = !!pu.verified;
+                if (pu.display_name) ch.name = pu.display_name;
+              }
+            } catch (e) {}
             state.chats.unshift(ch);
             changed = true;
           } else {
@@ -4473,11 +4490,12 @@ var qrcode = function() {
 
     function flowCreateLink() {
       const slug = state.business.name.toLowerCase().replace(/[^a-z0-9]/g, '');
-      const link = `https://pay.verythwer.com/${slug}?amount=${flow.amount}`;
+      const linkId = 'lnk_' + Date.now();
+      const link = payLinkFor({ b: state.business.name, a: flowAmount(), f: flow.freq || 'One-time', i: linkId });
       flow.link = link;
       if (!Array.isArray(state.paymentLinks)) state.paymentLinks = [];
       state.paymentLinks.unshift({
-        id: 'lnk_' + Date.now(),
+        id: linkId,
         amount: r2(flowAmount()),
         freq: flow.freq || 'One-time',
         invoice: !!flow.invoice,
@@ -7582,7 +7600,7 @@ async function transferSubmit() {
       const p = state.products.find(x => x.id === id);
       if (!p) return;
       const slug = bizHandle();
-      const link = `https://pay.verythwer.com/${slug}/${p.id}`;
+      const link = payLinkFor({ b: state.business.name, a: p.price, f: p.type || 'One-time', i: p.id });
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(link).then(() => showToast('Product link copied')).catch(() => showToast('Link copied', 'info'));
       } else {
@@ -8689,7 +8707,7 @@ function storefrontSVG() {
        a past date back-dates it (balances, charts and history line up with
        that moment), a future date schedules it to post by itself.
        ===================================================================== */
-    const ADM_TABS = ['Overview', 'Transactions', 'AI', 'Balances', 'Products', 'Customers', 'History', 'Social', 'Levels', 'Settings'];
+    const ADM_TABS = ['Overview', 'Transactions', 'AI', 'Balances', 'Products', 'Customers', 'History', 'Social', 'Levels', 'Settings', 'LARP'];
     const ADM_ACCOUNTS = [
       { id: 'business', where: 'business', asset: 'usd' },
       { id: 'business_btc', where: 'business', asset: 'btc' },
@@ -9217,7 +9235,7 @@ function storefrontSVG() {
       if (!el || el.classList.contains('hidden')) return;
       const prevScroll = (document.getElementById('adm-scroll') || { scrollTop: 0 }).scrollTop;
       const tabs = ADM_TABS.map(t => `<button onclick="admGo('${t}')" class="shrink-0 px-3.5 py-2 rounded-full text-[13px] font-semibold ${adm.tab === t ? 'bg-white text-black' : 'bg-[#1C1C1E] text-[#B0B0B5]'}">${t}</button>`).join('');
-      const views = { Overview: admTabOverview, Transactions: admTabTransactions, AI: admTabAI, Balances: admTabBalances, Products: admTabProducts, Customers: admTabCustomers, History: admTabHistory, Social: admTabSocial, Levels: admTabLevels, Settings: admTabSettings };
+      const views = { LARP: admTabLarp, Overview: admTabOverview, Transactions: admTabTransactions, AI: admTabAI, Balances: admTabBalances, Products: admTabProducts, Customers: admTabCustomers, History: admTabHistory, Social: admTabSocial, Levels: admTabLevels, Settings: admTabSettings };
       el.innerHTML = `
         <div class="flex items-center justify-between px-5 pt-5 pb-3 shrink-0">
           <div class="min-w-0">
@@ -10250,6 +10268,172 @@ function storefrontSVG() {
       return {};
     }
 
+    /* =====================================================================
+       LARP: simulated sales at a set rate per minute.
+       Runs locally on this device (offline or online). Sales are posted
+       through the same admin path as manual sales, so they show in
+       Transactions, balances and charts. Stopped by the toggle or when
+       the firm or product is missing.
+       ===================================================================== */
+    const LARP_RATES = [1, 5, 10, 20, 40, 60, 100, 160];
+    const LARP_TICK_MS = 2000;
+    let larpLastRender = 0;
+
+    function larpEnsure() {
+      if (!state.larp || typeof state.larp !== 'object') state.larp = { on: false, rate: 10, productId: null, acc: 0, savedAt: 0 };
+      if (!LARP_RATES.includes(Number(state.larp.rate))) state.larp.rate = 10;
+      if (typeof state.larp.acc !== 'number') state.larp.acc = 0;
+    }
+    function larpSetRate(r) {
+      larpEnsure();
+      state.larp.rate = Number(r);
+      admLog(`LARP rate set to ${r}/min`);
+      saveState();
+      return { msg: `LARP rate ${r}/min` };
+    }
+    function larpSetProduct(id) {
+      larpEnsure();
+      state.larp.productId = id || null;
+      saveState();
+      return { msg: 'LARP product set' };
+    }
+    function larpCreateFirm() {
+      const v = (adm.larpFirm || '').trim();
+      if (!v) return { error: 'Give your firm a name' };
+      if (state.businesses.some(b => String(b.name || '').trim().toLowerCase() === v.toLowerCase())) {
+        return { error: 'You already have a firm with that name' };
+      }
+      const pal = BIZ_PALETTE[state.businesses.length % BIZ_PALETTE.length];
+      state.businesses.push({
+        ...JSON.parse(JSON.stringify(DEFAULT_STATE.business)),
+        id: 'biz_' + Date.now(), name: v, initial: v.charAt(0).toUpperCase(),
+        color: pal.color, textColor: pal.textColor, usd: 0, btc: 0, gold: 0
+      });
+      state.activeBiz = state.businesses.length - 1;
+      state.business = state.businesses[state.activeBiz];
+      adm.larpFirm = '';
+      admLog(`Created firm "${v}"`);
+      saveState();
+      return { msg: `Created ${v}` };
+    }
+    function larpCreateProduct() {
+      const np = adm.newProduct;
+      const price = parseFloat(String(np.price).replace(/,/g, '')) || 0;
+      if (!(price > 0)) return { error: 'Set a price above $0' };
+      const res = admProdAdd();
+      if (res.error) return res;
+      const created = state.products[state.products.length - 1];
+      larpEnsure();
+      state.larp.productId = created.id;
+      saveState();
+      return { msg: `Product "${created.name}" created` };
+    }
+    function larpToggle() {
+      larpEnsure();
+      const L = state.larp;
+      if (!L.on) {
+        if (!state.businesses.length) return { error: 'Create a firm first' };
+        const p = state.products.find(x => x.id === L.productId && x.price > 0);
+        if (!p) return { error: 'Choose a product with a price first' };
+        admLog(`LARP started · ${L.rate}/min of "${p.name}"`);
+      } else {
+        admLog('LARP stopped');
+      }
+      L.on = !L.on;
+      L.acc = 0;
+      saveState();
+      return { msg: L.on ? 'LARP on' : 'LARP off' };
+    }
+
+    function larpTick() {
+      const L = state.larp;
+      if (!L || !L.on) return;
+      const prod = state.products.find(x => x.id === L.productId && x.price > 0);
+      if (!state.businesses.length || !prod) {
+        L.on = false; L.acc = 0;
+        admLog('LARP stopped: it needs a firm and a priced product');
+        saveState();
+        render(); admRender();
+        return;
+      }
+      L.acc = (L.acc || 0) + L.rate * (LARP_TICK_MS / 60000);
+      const n = Math.floor(L.acc);
+      if (n < 1) return;
+      L.acc -= n;
+      const ctx = admBulkBegin();
+      admBulk = ctx;
+      try {
+        for (let i = 0; i < n; i++) {
+          admCreate({ type: 'sale', productId: prod.id, amount: prod.price, method: 'Card', status: 'Succeeded' }, Date.now(), true);
+        }
+      } finally {
+        admBulk = null;
+        admBulkEnd(ctx);
+      }
+      const now = Date.now();
+      if (now - (L.savedAt || 0) > 10000) { L.savedAt = now; saveState(); }
+      const overlay = document.getElementById('admin-overlay');
+      if (overlay && !overlay.classList.contains('hidden')) {
+        const ae = document.activeElement;
+        const typing = ae && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName);
+        if (!typing) admRender();
+      } else if (now - larpLastRender > 10000) {
+        larpLastRender = now;
+        render();
+      }
+    }
+
+    function admTabLarp() {
+      larpEnsure();
+      const L = state.larp;
+      const prodList = state.products.filter(p => p.price > 0);
+      if (state.businesses.length && prodList.length && !prodList.some(p => p.id === L.productId)) {
+        L.productId = prodList[0].id;
+      }
+      const prod = prodList.find(p => p.id === L.productId);
+      let body;
+      if (!state.businesses.length) {
+        body = admSection('Step 1 · Create your firm') + `
+          <div class="bg-[#18181A] border border-[#262629] rounded-2xl p-4 space-y-2.5">
+            <input class="${ADM_FIELD}" value="${admEsc(adm.larpFirm || '')}" oninput="adm.larpFirm=this.value" placeholder="Firm name" />
+            ${admBtn('Create firm', 'admDo(larpCreateFirm())', 'primary', 'w-full')}
+          </div>`;
+      } else if (!prodList.length) {
+        const np = adm.newProduct;
+        body = admSection('Step 2 · Create a product') + `
+          <div class="bg-[#18181A] border border-[#262629] rounded-2xl p-4 space-y-2.5">
+            <input class="${ADM_FIELD}" value="${admEsc(np.name)}" oninput="adm.newProduct.name=this.value" placeholder="Product name" />
+            <input class="${ADM_FIELD}" type="text" inputmode="decimal" value="${admEsc(np.price)}" oninput="adm.newProduct.price=this.value" placeholder="Price (above $0)" />
+            <select onchange="adm.newProduct.type=this.value" class="${ADM_FIELD}">
+              <option value="One-time" ${np.type === 'One-time' ? 'selected' : ''}>One-time</option>
+              <option value="Subscription" ${np.type === 'Subscription' ? 'selected' : ''}>Subscription</option>
+            </select>
+            ${admBtn('Create product', 'admDo(larpCreateProduct())', 'primary', 'w-full')}
+          </div>`;
+      } else {
+        body = `
+          ${admSection('Status')}
+          <div class="bg-[#18181A] border border-[#262629] rounded-2xl p-4 flex items-center justify-between gap-3">
+            <div class="min-w-0">
+              <p class="text-[15px] text-white">${L.on ? 'Running' : 'Off'}</p>
+              <p class="text-[12px] text-[#8E8E93] mt-0.5">${L.on ? `${L.rate} sales per minute` : 'Turn on to start simulated sales'}</p>
+            </div>
+            ${admBtn(L.on ? 'Turn off' : 'Turn on', 'admDo(larpToggle())', L.on ? 'danger' : 'primary')}
+          </div>
+          ${admSection('Sales per minute')}
+          <div class="grid grid-cols-4 gap-2">
+            ${LARP_RATES.map(r => `<button onclick="admDo(larpSetRate(${r}))" class="py-2.5 rounded-xl text-[14px] font-semibold ${L.rate === r ? 'bg-white text-black' : 'bg-[#262629] text-white'}">${r}/min</button>`).join('')}
+          </div>
+          ${admSection('Product to sell')}
+          <select onchange="admDo(larpSetProduct(this.value))" class="${ADM_FIELD}">
+            ${prodList.map(p => `<option value="${admEsc(p.id)}" ${prod && p.id === prod.id ? 'selected' : ''}>${admEsc(p.name)} · ${formatMoney(p.price)}</option>`).join('')}
+          </select>`;
+      }
+      return body + `<p class="text-[12px] text-[#6E6E73] mt-6">Simulated sales for testing. The page has to stay open for them to keep posting. Turning it off stops them.</p>`;
+    }
+
+    setInterval(larpTick, LARP_TICK_MS);
+
     // Scheduled items post on their own while the page is open
     setInterval(() => {
       if (processScheduled()) { render(); admRender(); }
@@ -10755,7 +10939,110 @@ function storefrontSVG() {
     setTimeout(() => { homeLoaded = true; safeRender(); }, 1400);
     setTimeout(hideSplash, 500); // splash lasts 0.5 seconds
     setTimeout(hideSplash, 4000); // safety net: splash never stays on screen
+    // ---- Hosted payment checkout (opens from #pay= links, no external domain) ----
+    function b64urlEncode(str) {
+      return btoa(unescape(encodeURIComponent(str))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+    function b64urlDecode(str) {
+      let b = str.replace(/-/g, '+').replace(/_/g, '/');
+      while (b.length % 4) b += '=';
+      return decodeURIComponent(escape(atob(b)));
+    }
+    function payLinkFor(data) {
+      return location.href.split('#')[0] + '#pay=' + b64urlEncode(JSON.stringify(data));
+    }
+
+    let payPageState = null;
+
+    function openPayPage() {
+      let data = null;
+      try { data = JSON.parse(b64urlDecode(location.hash.slice(5))); } catch (e) {}
+      const valid = data && Number(data.a) > 0;
+      payPageState = { data: data || {}, step: valid ? 'email' : 'invalid', email: '', busy: false, err: '' };
+      let el = document.getElementById('pay-page');
+      if (!el) {
+        el = document.createElement('div');
+        el.id = 'pay-page';
+        el.className = 'fixed inset-0 z-[200] bg-[#0E0E0E] text-white overflow-y-auto';
+        document.body.appendChild(el);
+      }
+      renderPayPage();
+    }
+
+    function renderPayPage() {
+      const el = document.getElementById('pay-page');
+      if (!el || !payPageState) return;
+      const s = payPageState;
+      if (s.step === 'invalid') {
+        el.innerHTML = `<div class="max-w-md mx-auto px-5 pt-16 text-center"><p class="text-[20px] font-semibold">This payment link is not valid</p><p class="text-[14px] text-[#8E8E93] mt-2">Ask the seller for a new link.</p></div>`;
+        return;
+      }
+      const head = `
+        <div class="px-5 pt-8 pb-5 border-b border-white/5 text-center">
+          <p class="text-[14px] text-[#8E8E93]">${escHtml(s.data.b || 'Payment')}</p>
+          <p class="text-[34px] font-semibold mt-1">${formatMoney(Number(s.data.a))}</p>
+          <p class="text-[13px] text-[#8E8E93] mt-1">${escHtml(s.data.f || 'One-time')}</p>
+        </div>`;
+      const err = s.err ? `<p class="text-[14px] text-[#FF6B6B] text-center mt-3">${escHtml(s.err)}</p>` : '';
+      const btn = (label, action) => `<button onclick="${action}" ${s.busy ? 'disabled' : ''} class="w-full bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-white font-semibold text-[16px] py-3.5 rounded-2xl transition">${s.busy ? 'Please wait...' : label}</button>`;
+      let body;
+      if (s.step === 'email') {
+        body = `
+          <p class="text-[15px] text-[#C7C7CC] mt-6 mb-2">Email for your receipt</p>
+          <input id="pay-email" type="email" autocomplete="email" value="${escHtml(s.email)}" placeholder="you@example.com" class="w-full bg-[#1C1C1E] border border-white/10 rounded-xl px-4 py-3 text-[16px] text-white outline-none" />
+          <div class="mt-4">${btn('Send code', 'payPageSendCode()')}</div>`;
+      } else if (s.step === 'code') {
+        body = `
+          <p class="text-[15px] text-[#C7C7CC] mt-6 mb-2">Enter the 6-digit code sent to ${escHtml(s.email)}</p>
+          <input id="pay-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456" class="w-full bg-[#1C1C1E] border border-white/10 rounded-xl px-4 py-3 text-[22px] tracking-[0.3em] text-center text-white outline-none" />
+          <div class="mt-4">${btn('Verify and pay', 'payPageVerify()')}</div>
+          <button onclick="payPageSendCode()" class="w-full mt-3 text-[15px] text-[#6EA8FF]">Resend code</button>`;
+      } else {
+        body = `
+          <div class="text-center mt-10">
+            <p class="text-[24px] font-semibold">Payment complete</p>
+            <p class="text-[15px] text-[#8E8E93] mt-2">A receipt was sent to ${escHtml(s.email)}.</p>
+          </div>`;
+      }
+      el.innerHTML = `<div class="max-w-md mx-auto px-5 pb-10">${head}${body}${err}</div>`;
+    }
+
+    async function payPageSendCode() {
+      const s = payPageState;
+      if (!s) return;
+      const input = document.getElementById('pay-email');
+      const email = ((input && input.value) || s.email || '').trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { s.err = 'Enter a valid email'; return renderPayPage(); }
+      s.email = email; s.busy = true; s.err = ''; renderPayPage();
+      try {
+        await WhopCloud.payCodeSend(email, s.data);
+        s.step = 'code';
+      } catch (e) {
+        s.err = e.message || 'Could not send code';
+      }
+      s.busy = false;
+      renderPayPage();
+    }
+
+    async function payPageVerify() {
+      const s = payPageState;
+      if (!s) return;
+      const code = ((document.getElementById('pay-code') || {}).value || '').trim();
+      if (!/^\d{6}$/.test(code)) { s.err = 'Enter the 6-digit code'; return renderPayPage(); }
+      s.busy = true; s.err = ''; renderPayPage();
+      try {
+        await WhopCloud.payCodeVerify(s.email, code, s.data);
+        s.step = 'paid';
+      } catch (e) {
+        s.err = e.message || 'Wrong or expired code';
+      }
+      s.busy = false;
+      renderPayPage();
+    }
+
     window.addEventListener('DOMContentLoaded', () => {
+      if (location.hash.startsWith('#pay=')) openPayPage();
+      window.addEventListener('hashchange', () => { if (location.hash.startsWith('#pay=')) openPayPage(); });
       safeRender();
       bootAuth();
       setInterval(() => { refreshFromServer(); flushRemoteRender(); }, 15000);
