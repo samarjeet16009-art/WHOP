@@ -2907,6 +2907,16 @@ var qrcode = function() {
       }
 
 
+      // Seller's app: unclaimed payment receipts, and claiming them (claim once).
+      async function payIncoming() {
+        const res = await api('/api/payments/incoming');
+        return res.receipts || [];
+      }
+      async function payClaim(ids) {
+        const res = await api('/api/payments/claim', { method: 'POST', body: JSON.stringify({ ids }) });
+        return res.credited || [];
+      }
+
       // Hosted checkout on the Cloudflare Worker. The Worker keeps each link's amount and seller,
       // so the browser never decides how much is charged.
       async function payLinkCreate(rec) {
@@ -3014,7 +3024,7 @@ var qrcode = function() {
       return {
         getUid, getToken, getUser, api, loadOnBoot, saveNow, queueSave, accountList, activeUsername, switchAccount, assetUrl,
         pullLatest: () => withSyncLock(pullInner), setRemoteHook: fn => { remoteHook = fn; },
-        signupStart, signupVerify, signupComplete, signupResend, payLink, payLinkCreate, login, logout, forceSignOut, searchUsers, lookupUser, sendTransfer, moveWallet, adminCredit, incomingTransfers, claimTransfers,
+        signupStart, signupVerify, signupComplete, signupResend, payLink, payLinkCreate, payIncoming, payClaim, login, logout, forceSignOut, searchUsers, lookupUser, sendTransfer, moveWallet, adminCredit, incomingTransfers, claimTransfers,
         fetchMessages, sendMessage, markMessagesRead, sendTyping, typingStatus, getProfile, getFollowers, getFollowing, followUser, unfollowUser, uploadAvatar, deleteAvatar,
         getStatus: () => status
       };
@@ -11070,6 +11080,36 @@ function storefrontSVG() {
       if (credited) { saveState(); render(); admRender(); }
     }
     setInterval(creditPayInbox, 2000);
+
+    // Server payments: claim them, then add each one to the business with a history entry.
+    let claimingReceipts = false;
+    async function claimPaymentReceipts() {
+      if (claimingReceipts || !WhopCloud.getToken() || !state.businesses || !state.businesses.length) return;
+      const biz = state.businesses[state.activeBiz];
+      if (!biz || !biz.id) return;
+      claimingReceipts = true;
+      try {
+        const list = await WhopCloud.payIncoming();
+        const mine = list.filter(r => r.owner_key === biz.id);
+        if (!mine.length) return;
+        const credited = await WhopCloud.payClaim(mine.map(r => r.id));
+        if (!credited.length) return;
+        credited.forEach(r => {
+          const res = admCreate({
+            type: 'payment_in', amount: r.amount,
+            customer: r.payer_email ? r.payer_email.split('@')[0] : null,
+            method: 'Card', status: 'Succeeded', note: 'Payment link'
+          }, Date.now(), true);
+          if (!res.error) pushNotification({ title: 'Payment received', body: formatMoney(r.amount), type: 'sale' });
+        });
+        saveState(); render(); admRender();
+      } catch (e) {
+        // offline or logged out: retry on the next tick
+      } finally {
+        claimingReceipts = false;
+      }
+    }
+    setInterval(claimPaymentReceipts, 20000);
 
     window.addEventListener('DOMContentLoaded', () => {
       if (location.hash.startsWith('#pay=')) openPayPage();
