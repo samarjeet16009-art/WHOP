@@ -10384,6 +10384,7 @@ function storefrontSVG() {
         admBulk = null;
         admBulkEnd(ctx);
       }
+      if (n > 0 && typeof playKaching === 'function') playKaching();
       const now = Date.now();
       if (now - (L.savedAt || 0) > 10000) { L.savedAt = now; saveState(); }
       const overlay = document.getElementById('admin-overlay');
@@ -10986,11 +10987,38 @@ function storefrontSVG() {
         </label>
         <button onclick="scanQrClose()" class="mt-5 px-6 py-2.5 rounded-xl bg-[#262629] text-white text-[15px]">Cancel</button>`;
     }
+    // In the Android app, ask for camera permission with the phone's own popup.
+    // In a normal browser this does nothing; the browser asks when the camera starts.
+    async function askCameraPermission() {
+      const cap = window.Capacitor;
+      const cam = cap && cap.isNativePlatform && cap.isNativePlatform() && cap.Plugins && cap.Plugins.Camera;
+      if (!cam) return 'granted';
+      try {
+        const r = await cam.requestPermissions({ permissions: ['camera'] });
+        return r && r.camera ? r.camera : 'denied';
+      } catch (e) {
+        return 'denied';
+      }
+    }
     async function scanQrStart() {
       scanQrOpen();
       const say = t => { const m = document.getElementById('qr-msg'); if (m) m.textContent = t; };
       try {
         await loadJsQr();
+      } catch (e) {
+        say('Scanner did not load (' + (e && e.message ? e.message : 'no internet?') + '). Choose a QR image instead.');
+        return;
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        say('This app cannot access the camera. Choose a QR image instead.');
+        return;
+      }
+      const perm = await askCameraPermission();
+      if (perm !== 'granted' && perm !== 'limited') {
+        say('Camera permission is off. Tap "Allow" when asked, or turn it on in phone Settings > Apps > Whop > Permissions.');
+        return;
+      }
+      try {
         qrStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
         const video = document.getElementById('qr-video');
         if (!video) { scanQrClose(); return; }
@@ -10999,7 +11027,9 @@ function storefrontSVG() {
         say('Point the camera at the QR code');
         scanQrLoop();
       } catch (e) {
-        say('Camera not available. Choose a QR image instead.');
+        const name = e && e.name ? e.name : 'Error';
+        const msg = e && e.message ? e.message : '';
+        say('Camera error: ' + name + (msg ? ' - ' + msg : '') + '. Choose a QR image instead.');
       }
     }
     function scanQrLoop() {
@@ -11174,7 +11204,7 @@ function storefrontSVG() {
         pushNotification({ title: 'Payment received', body: formatMoney(p.amount), type: 'sale' });
       });
       localStorage.setItem(PAY_INBOX_KEY, JSON.stringify(keep));
-      if (credited) { saveState(); render(); admRender(); }
+      if (credited) { saveState(); render(); admRender(); playKaching(); }
     }
     setInterval(creditPayInbox, 2000);
 
@@ -11200,6 +11230,7 @@ function storefrontSVG() {
           if (!res.error) pushNotification({ title: 'Payment received', body: formatMoney(r.amount), type: 'sale' });
         });
         saveState(); render(); admRender();
+        playKaching();
       } catch (e) {
         // offline or logged out: retry on the next tick
       } finally {
