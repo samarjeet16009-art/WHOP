@@ -4923,6 +4923,7 @@ function depAccountStep() {
     <div class="border-t border-white/5">
       ${flowRow(ownerAvatar('business'), state.business.name, 'Firm · ' + formatMoney(getBusinessTotal()), "flowSet('target','business','dep-asset')", chev)}
       ${flowRow(ownerAvatar('personal'), profileName(), 'Username · ' + formatMoney(personalTotal()), "flowSet('target','personal','dep-asset')", chev)}
+      ${flowRow('<span class="w-10 h-10 rounded-full bg-[#2A2A2D] flex items-center justify-center shrink-0">' + ico('<path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h3v3h-3zM20 20h-3M20 14v3"/>', 'w-5 h-5 text-white') + '</span>', 'Scan QR code', 'Scan a payment QR to pay it', 'scanQrStart()', chev)}
     </div>`;
 }
 function depAssetStep() {
@@ -10952,6 +10953,102 @@ function storefrontSVG() {
     setTimeout(() => { homeLoaded = true; safeRender(); }, 1400);
     setTimeout(hideSplash, 500); // splash lasts 0.5 seconds
     setTimeout(hideSplash, 4000); // safety net: splash never stays on screen
+    // ---- QR scanner (Deposit > Scan QR code). Reads a Whop payment QR and opens its checkout. ----
+    let qrStream = null, qrRaf = null;
+    function loadJsQr() {
+      if (window.jsQR) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = 'https://cdnjs.cloudflare.com/ajax/libs/jsQR/1.4.0/jsQR.min.js';
+        s.onload = resolve;
+        s.onerror = () => reject(new Error('Scanner failed to load'));
+        document.head.appendChild(s);
+      });
+    }
+    function scanQrOpen() {
+      let el = document.getElementById('qr-scan');
+      if (!el) {
+        el = document.createElement('div');
+        el.id = 'qr-scan';
+        el.className = 'fixed inset-0 z-[220] bg-black/95 flex flex-col items-center justify-center p-5';
+        document.body.appendChild(el);
+      }
+      el.innerHTML = `
+        <p class="text-white text-[17px] font-semibold mb-3">Scan payment QR</p>
+        <div class="relative w-full max-w-sm aspect-square rounded-2xl overflow-hidden bg-[#111]">
+          <video id="qr-video" playsinline muted class="w-full h-full object-cover"></video>
+          <div class="absolute inset-8 border-2 border-white/60 rounded-xl pointer-events-none"></div>
+        </div>
+        <canvas id="qr-canvas" class="hidden"></canvas>
+        <p id="qr-msg" class="text-[14px] text-[#8E8E93] mt-3 text-center">Starting camera...</p>
+        <label class="mt-4 text-[14px] text-[#6EA8FF] cursor-pointer">Or choose a QR image
+          <input type="file" accept="image/*" class="hidden" onchange="scanQrFile(this.files[0])" />
+        </label>
+        <button onclick="scanQrClose()" class="mt-5 px-6 py-2.5 rounded-xl bg-[#262629] text-white text-[15px]">Cancel</button>`;
+    }
+    async function scanQrStart() {
+      scanQrOpen();
+      const say = t => { const m = document.getElementById('qr-msg'); if (m) m.textContent = t; };
+      try {
+        await loadJsQr();
+        qrStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+        const video = document.getElementById('qr-video');
+        if (!video) { scanQrClose(); return; }
+        video.srcObject = qrStream;
+        await video.play();
+        say('Point the camera at the QR code');
+        scanQrLoop();
+      } catch (e) {
+        say('Camera not available. Choose a QR image instead.');
+      }
+    }
+    function scanQrLoop() {
+      const video = document.getElementById('qr-video');
+      const canvas = document.getElementById('qr-canvas');
+      if (!video || !qrStream) return;
+      if (video.readyState === video.HAVE_ENOUGH_DATA && video.videoWidth) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const code = window.jsQR && jsQR(img.data, img.width, img.height, { inversionAttempts: 'dontInvert' });
+        if (code && code.data) return scanQrHandle(code.data);
+      }
+      qrRaf = requestAnimationFrame(scanQrLoop);
+    }
+    async function scanQrFile(file) {
+      if (!file) return;
+      try { await loadJsQr(); } catch (e) { return showToast('Scanner failed to load', 'error'); }
+      const img = new Image();
+      img.onload = () => {
+        const c = document.createElement('canvas');
+        c.width = img.width; c.height = img.height;
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0);
+        const d = ctx.getImageData(0, 0, c.width, c.height);
+        const code = window.jsQR && jsQR(d.data, d.width, d.height);
+        if (code && code.data) scanQrHandle(code.data);
+        else showToast('No QR code found in that image', 'error');
+      };
+      img.src = URL.createObjectURL(file);
+    }
+    function scanQrClose() {
+      if (qrRaf) cancelAnimationFrame(qrRaf);
+      qrRaf = null;
+      if (qrStream) qrStream.getTracks().forEach(t => t.stop());
+      qrStream = null;
+      const el = document.getElementById('qr-scan');
+      if (el) el.remove();
+    }
+    function scanQrHandle(text) {
+      scanQrClose();
+      const m = String(text).match(/#pay=[A-Za-z0-9_-]+$/);
+      if (!m) return showToast('That QR is not a payment link', 'error');
+      closeFlow();
+      location.hash = m[0];   // the existing hashchange listener opens the checkout
+    }
+
     // ---- Hosted payment checkout (opens from #pay= links, no external domain) ----
     function b64urlEncode(str) {
       return btoa(unescape(encodeURIComponent(str))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
